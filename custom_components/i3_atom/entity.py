@@ -18,7 +18,10 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.helpers.typing import UNDEFINED
+try:
+    from homeassistant.helpers.typing import Undefined
+except ImportError:  # Home Assistant before 2026.12, which named it UNDEFINED
+    from homeassistant.helpers.typing import UNDEFINED as Undefined
 
 from .const import DOMAIN, options_schema, vol
 from .model import ASSUMED_WINDOW_S, EntitySpec, RegistryRow, channel_of, plan_entity_id_claims
@@ -169,13 +172,13 @@ class I3Entity(RestoreEntity):
         entity has when nothing better is available. When the bundle is there
         it is never consulted.
 
-        UNDEFINED and not None is what a missing translation gives back, which
+        Undefined and not None is what a missing translation gives back, which
         is worth stating because the two are easy to confuse and only one of
         them happens: a first version of this tested for None, changed
         nothing, and looked from the outside exactly like no fallback at all.
         """
         translated = super().name
-        if translated is None or translated is UNDEFINED:
+        if translated is None or translated is Undefined:
             return self._spec.name
         return translated
 
