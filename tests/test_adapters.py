@@ -100,3 +100,12 @@ def test_a_name_and_a_translation_key_are_never_both_set():
                 and t.value.id == "self"}
         both = {"_attr_name", "_attr_translation_key"} & flat
         assert len(both) < 2, f"both set unconditionally in __init__: {both}"
+
+
+def test_manifest_keys_are_in_hassfests_order():
+    """hassfest refuses a manifest unless it is `domain`, `name`, then the rest
+    alphabetically - and a release made from it has already been published."""
+    import json
+    keys = list(json.loads((PACKAGE / "manifest.json").read_text()))
+    assert keys[:2] == ["domain", "name"]
+    assert keys[2:] == sorted(keys[2:])
