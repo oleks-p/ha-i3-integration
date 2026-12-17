@@ -106,7 +106,7 @@ async def test_choosing_mqtt_creates_an_entry_with_that_transport(hass, yaml_pre
 
 async def test_choosing_socket_asks_for_the_address_and_the_certificate_files(hass, yaml_present):
     result = await _to_socket_step(hass)
-    assert result["type"] is FlowResultType.FORM and result["step_id"] == "socket"
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "upload"
     assert {CONF_HOST, CONF_PORT, "cert_file", "key_file"} <= set(result["data_schema"].schema)
 
 
@@ -304,3 +304,180 @@ async def test_removing_the_entry_removes_its_certificate(hass, setup_i3, pair, 
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
     assert _stored(hass) == []
+
+
+# ── enrolling over Bluetooth ────────────────────────────────────────────────
+
+BLE = "custom_components.i3_atom.config_flow"
+ADDRESS = "AA:BB:CC:00:11:22"                    # a placeholder, not a real device
+PIN = "4821"                                     # a placeholder PIN
+
+
+@pytest.fixture
+def bluetooth_present():
+    """Home Assistant with an adapter and one controller in range."""
+    with patch(f"{BLE}._bluetooth_scanners", return_value=1), \
+         patch(f"{BLE}._ble_devices", return_value=[(ADDRESS, f"{ADDRESS} (-58 dBm)")]):
+        yield
+
+
+@pytest.fixture
+def ble_link():
+    """The Bluetooth connection and the enrollment, both faked."""
+    @contextlib.asynccontextmanager
+    async def connect(_hass, address):
+        assert address == ADDRESS
+        yield object()
+
+    with patch(f"{BLE}._ble_connect", connect), \
+         patch(f"{BLE}.enroll_over_ble", AsyncMock(return_value="newkeyid0000001")) as enroll:
+        yield enroll
+
+
+async def _to_menu(hass):
+    return await _to_socket_step(hass)
+
+
+def _enroll_input(**extra) -> dict:
+    return {CONF_HOST: "192.0.2.10", CONF_PORT: 12345, "ble_address": ADDRESS,
+            "pin": PIN, "name": "Home Assistant", **extra}
+
+
+async def _to_enroll_form(hass):
+    result = await _to_menu(hass)
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "enroll"})
+
+
+async def test_without_bluetooth_the_choice_goes_straight_to_the_upload(hass, yaml_present):
+    result = await _to_socket_step(hass)
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "upload"
+
+
+async def test_with_bluetooth_the_choice_is_enroll_or_upload(hass, yaml_present, bluetooth_present):
+    result = await _to_socket_step(hass)
+    assert result["type"] is FlowResultType.MENU
+    assert set(result["menu_options"]) == {"enroll", "upload"}
+
+
+async def test_an_enrollment_makes_and_stores_a_pair_and_connects(
+    hass, yaml_present, bluetooth_present, ble_link, fake_transport
+):
+    result = await _to_enroll_form(hass)
+    assert result["step_id"] == "enroll"
+    with patch(CHECK, AsyncMock()) as check:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], _enroll_input())
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    data = result["data"]
+    assert data[CONF_TRANSPORT] == TRANSPORT_SOCKET and data[CONF_HOST] == "192.0.2.10"
+    assert os.stat(data[CONF_KEY_PATH]).st_mode & 0o077 == 0
+    check.assert_awaited_once_with("192.0.2.10", 12345, data[CONF_CERT_PATH], data[CONF_KEY_PATH])
+    ble_link.assert_awaited_once()
+    client, pin, name, cert_pem = ble_link.await_args.args
+    assert (pin, name) == (PIN, "Home Assistant")
+    assert "BEGIN CERTIFICATE" in cert_pem and "PRIVATE KEY" not in cert_pem
+    assert pathlib.Path(data[CONF_CERT_PATH]).read_text() == cert_pem
+    assert PIN not in repr(data)
+
+
+async def test_a_refused_pin_is_not_tried_again(hass, yaml_present, bluetooth_present, ble_link):
+    from custom_components.i3_atom.ble import PinRefused
+    ble_link.side_effect = PinRefused("no")
+    result = await _to_enroll_form(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert result["type"] is FlowResultType.FORM and result["errors"] == {"base": "pin_refused"}
+    assert ble_link.await_count == 1
+    assert _stored(hass) == []
+
+
+@pytest.mark.parametrize(("raised", "reason"), [
+    ("KeyLimit", "key_limit"), ("EnrollFailed", "ble_failed"), ("BleError", "ble_failed"),
+    ("TimeoutError", "ble_failed")])
+async def test_an_enrollment_that_fails_says_why_and_keeps_nothing(
+    hass, yaml_present, bluetooth_present, ble_link, raised, reason
+):
+    from custom_components.i3_atom import ble
+    ble_link.side_effect = TimeoutError() if raised == "TimeoutError" else getattr(ble, raised)("x")
+    result = await _to_enroll_form(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert result["errors"] == {"base": reason}
+    assert _stored(hass) == []
+
+
+async def test_a_controller_that_is_not_in_range_is_named(hass, yaml_present, bluetooth_present):
+    from custom_components.i3_atom.ble import BleError
+
+    @contextlib.asynccontextmanager
+    async def gone(_hass, _address):
+        raise BleError("out of range")
+        yield
+
+    result = await _to_enroll_form(hass)
+    with patch(f"{BLE}._ble_connect", gone):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert result["errors"] == {"base": "ble_failed"}
+
+
+async def test_an_enrolled_key_whose_connection_fails_is_tested_again_not_enrolled_again(
+    hass, yaml_present, bluetooth_present, ble_link, fake_transport
+):
+    """The certificate is on the controller now and holds one of its few slots:
+    a failed connection test must not cost another."""
+    result = await _to_enroll_form(hass)
+    with patch(CHECK, AsyncMock(side_effect=SocketCheckError("cannot_connect"))):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "verify"
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert len(_stored(hass)) == 2                          # kept for the retry
+    with patch(CHECK, AsyncMock()):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_HOST: "192.0.2.11", CONF_PORT: 12345})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HOST] == "192.0.2.11"
+    assert ble_link.await_count == 1
+
+
+async def test_abandoning_after_an_enrollment_removes_the_stored_pair(
+    hass, yaml_present, bluetooth_present, ble_link
+):
+    result = await _to_enroll_form(hass)
+    with patch(CHECK, AsyncMock(side_effect=SocketCheckError("cannot_connect"))):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert len(_stored(hass)) == 2
+    hass.config_entries.flow.async_abort(result["flow_id"])
+    await hass.async_block_till_done()
+    assert _stored(hass) == []
+
+
+async def test_the_enroll_form_lists_the_controllers_in_range(hass, yaml_present, bluetooth_present):
+    result = await _to_enroll_form(hass)
+    assert {"ble_address", "pin", "name", CONF_HOST, CONF_PORT} <= set(result["data_schema"].schema)
+
+
+# ── discovery ───────────────────────────────────────────────────────────────
+
+async def test_a_controller_found_on_the_network_fills_in_its_address(hass, yaml_present):
+    from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+    info = ZeroconfServiceInfo(
+        ip_address="192.0.2.50", ip_addresses=["192.0.2.50"], hostname="atom.local.",
+        name="Atom_000000000001._i3connect._tcp.local.", port=12345,
+        properties={"protocol": "1"}, type="_i3connect._tcp.local.")
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "zeroconf"}, data=info)
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "discovery_confirm"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["step_id"] == "upload"
+    host_key = next(k for k in result["data_schema"].schema if k == CONF_HOST)
+    assert host_key.default() == "192.0.2.50"
+
+
+async def test_discovery_without_yaml_is_not_offered(hass, mqtt_mock):
+    from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+    info = ZeroconfServiceInfo(
+        ip_address="192.0.2.50", ip_addresses=["192.0.2.50"], hostname="atom.local.",
+        name="Atom_000000000001._i3connect._tcp.local.", port=12345,
+        properties={}, type="_i3connect._tcp.local.")
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "zeroconf"}, data=info)
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "yaml_missing"

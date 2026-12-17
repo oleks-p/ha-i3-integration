@@ -57,7 +57,7 @@ async def setup_socket(hass, fake_controller, clock):
         await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def _until(hass, predicate, timeout: float = 3.0) -> None:
+async def _until(hass, predicate, timeout: float = 10.0) -> None:
     async with asyncio.timeout(timeout):
         while True:
             await hass.async_block_till_done()

@@ -87,3 +87,28 @@ def test_removing_only_touches_what_it_stored(tmp_path):
 
 def test_removing_what_is_already_gone_is_fine(tmp_path):
     certs.remove_pair(str(tmp_path), [str(tmp_path / ".storage" / "i3_atom" / "nope.pem")])
+
+
+# ── a pair made on this host, for enrolling ─────────────────────────────────
+
+def test_a_generated_pair_is_valid_and_named_as_the_controller_asks():
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+
+    cert_pem, key_pem = certs.generate_pair()
+    certs.validate_pair(cert_pem, key_pem)
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == (
+        "Self-Signed ESP32 TCP SSL")
+    assert cert.subject == cert.issuer                       # self-signed
+    assert cert.public_key().key_size == 2048
+    assert (cert.not_valid_after_utc - cert.not_valid_before_utc).days >= 3650
+
+
+def test_every_generated_pair_is_new():
+    assert certs.generate_pair()[1] != certs.generate_pair()[1]
+
+
+def test_the_certificate_text_carries_no_key():
+    cert_pem, _ = certs.generate_pair()
+    assert b"PRIVATE KEY" not in cert_pem

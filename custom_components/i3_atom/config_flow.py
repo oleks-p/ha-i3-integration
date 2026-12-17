@@ -5,28 +5,42 @@ form is the wrong place to edit it. What the entry holds is only how to reach
 the controllers - MQTT through Home Assistant's own integration (nothing more
 to say), or the controller's local socket (a host and a client certificate).
 
+The certificate is never typed as a path. Either Home Assistant makes one and
+enrolls it on the controller over Bluetooth (where it has an adapter), or one
+is uploaded. Either way it is stored privately by this integration and the
+entry remembers where.
+
 Adding the integration needs the `i3_atom:` block to exist already, since an
 entry without one has nothing to load.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.components.file_upload import process_uploaded_file
 from homeassistant.config_entries import SOURCE_RECONFIGURE, ConfigFlow, ConfigFlowResult
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
     FileSelector,
     FileSelectorConfig,
+    SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from . import DATA_YAML
-from .certs import CertError, remove_pair, store_pair, validate_pair
+from .ble import SERVICE, BleError, KeyLimit, PinRefused, enroll_over_ble
+from .certs import CertError, generate_pair, remove_pair, store_pair, validate_pair
 from .const import (
     CONF_CERT_PATH,
     CONF_HOST,
@@ -42,6 +56,62 @@ from .transport_socket import SocketCheckError, check_socket
 
 _LOGGER = logging.getLogger(__name__)
 
+#: Fields that carry an upload's id for the length of the form. Never stored.
+CONF_CERT_FILE = "cert_file"
+CONF_KEY_FILE = "key_file"
+CONF_BLE_ADDRESS = "ble_address"
+CONF_PIN = "pin"
+CONF_KEY_NAME = "name"
+DEFAULT_KEY_NAME = "Home Assistant"
+
+_FILES = FileSelector(FileSelectorConfig(accept=".pem,.crt,.cer,.key"))
+
+
+# ── Bluetooth, as far as setting up needs it ───────────────────────────────
+
+def _bluetooth_scanners(hass: HomeAssistant) -> int:
+    """How many Bluetooth adapters or proxies Home Assistant can connect through."""
+    if "bluetooth" not in hass.config.components:
+        return 0
+    from homeassistant.components import bluetooth
+    try:
+        return bluetooth.async_scanner_count(hass, connectable=True)
+    except Exception:                           # noqa: BLE001 - absent is not an error here
+        return 0
+
+
+def _ble_devices(hass: HomeAssistant) -> list[tuple[str, str]]:
+    """The controllers in range: (address, label), strongest first."""
+    from homeassistant.components import bluetooth
+    found = [i for i in bluetooth.async_discovered_service_info(hass, connectable=True)
+             if SERVICE in [u.lower() for u in i.service_uuids]]
+    found.sort(key=lambda i: i.rssi, reverse=True)
+    return [(i.address, f"{i.address} ({i.rssi} dBm)") for i in found]
+
+
+@contextlib.asynccontextmanager
+async def _ble_connect(hass: HomeAssistant, address: str) -> AsyncIterator[Any]:
+    """A connected Bluetooth client for the controller at `address`."""
+    from bleak.exc import BleakError
+    from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+    from homeassistant.components import bluetooth
+
+    device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
+    if device is None:
+        raise BleError("the controller is not in range")
+    try:
+        client = await establish_connection(
+            BleakClientWithServiceCache, device, "i3 Atom", max_attempts=3)
+    except BleakError as exc:
+        raise BleError(f"could not connect: {exc}") from exc
+    try:
+        yield client
+    finally:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
+# ── the forms ───────────────────────────────────────────────────────────────
 
 def _transport_schema(default: str) -> vol.Schema:
     return vol.Schema({
@@ -53,23 +123,38 @@ def _transport_schema(default: str) -> vol.Schema:
     })
 
 
-#: Fields that carry an upload's id for the length of the form. Never stored.
-CONF_CERT_FILE = "cert_file"
-CONF_KEY_FILE = "key_file"
-
-_FILES = FileSelector(FileSelectorConfig(accept=".pem,.crt,.cer,.key"))
-
-
-def _socket_schema(defaults: dict[str, Any], have_pair: bool) -> vol.Schema:
-    """The connection form. With a certificate already stored, uploading is
-    optional: leaving both empty keeps it."""
-    marker = vol.Optional if have_pair else vol.Required
-    return vol.Schema({
+def _address_fields(defaults: dict[str, Any]) -> dict:
+    return {
         vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, vol.UNDEFINED)): cv.string,
         vol.Required(CONF_PORT, default=defaults.get(CONF_PORT, DEFAULT_SOCKET_PORT)): cv.port,
+    }
+
+
+def _upload_schema(defaults: dict[str, Any], have_pair: bool) -> vol.Schema:
+    """With a certificate already stored, uploading is optional: leaving both
+    empty keeps it."""
+    marker = vol.Optional if have_pair else vol.Required
+    return vol.Schema({
+        **_address_fields(defaults),
         marker(CONF_CERT_FILE): _FILES,
         marker(CONF_KEY_FILE): _FILES,
     })
+
+
+def _enroll_schema(defaults: dict[str, Any], devices: list[tuple[str, str]]) -> vol.Schema:
+    return vol.Schema({
+        **_address_fields(defaults),
+        vol.Required(CONF_BLE_ADDRESS, default=devices[0][0] if devices else vol.UNDEFINED):
+            SelectSelector(SelectSelectorConfig(
+                options=[SelectOptionDict(value=a, label=label) for a, label in devices],
+                mode=SelectSelectorMode.DROPDOWN)),
+        vol.Required(CONF_PIN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+        vol.Required(CONF_KEY_NAME, default=DEFAULT_KEY_NAME): cv.string,
+    })
+
+
+def _verify_schema(defaults: dict[str, Any]) -> vol.Schema:
+    return vol.Schema(_address_fields(defaults))
 
 
 def _read_uploads(hass, cert_id: str, key_id: str) -> tuple[bytes, bytes]:
@@ -80,6 +165,13 @@ def _read_uploads(hass, cert_id: str, key_id: str) -> tuple[bytes, bytes]:
 class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
+    def __init__(self) -> None:
+        self._discovered: dict[str, Any] = {}
+        #: A pair that is already on the controller but not yet in an entry.
+        self._pending: tuple[str, str] | None = None
+
+    # ── how the flow starts ────────────────────────────────────────────────
+
     async def async_step_integration_discovery(
         self, discovery_info: dict[str, Any]
     ) -> ConfigFlowResult:
@@ -88,7 +180,25 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
         self._abort_if_unique_id_configured()
         return await self.async_step_user()
 
-    # ── first setup ────────────────────────────────────────────────────────
+    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
+        """A controller announced itself on the network: take its address."""
+        if not self.hass.data.get(DATA_YAML):
+            return self.async_abort(reason="yaml_missing")
+        await self.async_set_unique_id(DOMAIN, raise_on_progress=False)
+        self._abort_if_unique_id_configured()
+        self._discovered = {CONF_HOST: str(discovery_info.ip_address),
+                            CONF_PORT: discovery_info.port or DEFAULT_SOCKET_PORT}
+        self.context["title_placeholders"] = {"host": self._discovered[CONF_HOST]}
+        return await self.async_step_discovery_confirm()
+
+    async def async_step_discovery_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if user_input is None:
+            return self.async_show_form(
+                step_id="discovery_confirm",
+                description_placeholders={"host": self._discovered[CONF_HOST]})
+        return await self.async_step_socket()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -122,11 +232,24 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors={"base": "mqtt_missing"})
         return self._finish({CONF_TRANSPORT: TRANSPORT_MQTT})
 
+    # ── the local connection: enroll, or upload ────────────────────────────
+
     async def async_step_socket(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        existing = (dict(self._get_reconfigure_entry().data)
-                    if self.source == SOURCE_RECONFIGURE else {})
+        """Where a certificate comes from. Without Bluetooth there is no choice."""
+        if _bluetooth_scanners(self.hass):
+            return self.async_show_menu(step_id="socket", menu_options=["enroll", "upload"])
+        return await self.async_step_upload()
+
+    def _existing(self) -> dict[str, Any]:
+        return (dict(self._get_reconfigure_entry().data)
+                if self.source == SOURCE_RECONFIGURE else {})
+
+    async def async_step_upload(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        existing = self._existing()
         have_pair = bool(existing.get(CONF_CERT_PATH) and existing.get(CONF_KEY_PATH))
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -134,8 +257,99 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
             if not errors:
                 return self._finish(data, existing)
         return self.async_show_form(
-            step_id="socket", errors=errors,
-            data_schema=_socket_schema(user_input or existing, have_pair))
+            step_id="upload", errors=errors,
+            data_schema=_upload_schema(user_input or {**existing, **self._discovered}, have_pair))
+
+    async def async_step_enroll(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        devices = _ble_devices(self.hass)
+        defaults = {**self._existing(), **self._discovered}
+        errors: dict[str, str] = {}
+        if user_input is None and not devices:
+            errors["base"] = "no_controller_in_range"
+        if user_input is not None:
+            errors = await self._enroll(user_input)
+            if not errors:
+                return await self._verified(user_input)
+        return self.async_show_form(
+            step_id="enroll", errors=errors,
+            data_schema=_enroll_schema(user_input or defaults, devices))
+
+    async def _enroll(self, conn: dict[str, Any]) -> dict[str, str]:
+        """Make a pair here, put its certificate on the controller, keep the pair.
+
+        The PIN is passed through and never stored or logged. A refused PIN is
+        reported and not retried; nothing is stored unless the controller took
+        the certificate.
+        """
+        cert_pem, key_pem = await self.hass.async_add_executor_job(generate_pair)
+        try:
+            async with _ble_connect(self.hass, conn[CONF_BLE_ADDRESS]) as client:
+                await enroll_over_ble(client, conn[CONF_PIN], conn[CONF_KEY_NAME],
+                                      cert_pem.decode())
+        except PinRefused:
+            return {"base": "pin_refused"}
+        except KeyLimit:
+            return {"base": "key_limit"}
+        except (BleError, TimeoutError, OSError):
+            _LOGGER.debug("enrollment over Bluetooth failed", exc_info=True)
+            return {"base": "ble_failed"}
+        except Exception:                       # noqa: BLE001 - a form, not a traceback
+            _LOGGER.exception("enrollment over Bluetooth failed unexpectedly")
+            return {"base": "unknown"}
+        self._pending = await self.hass.async_add_executor_job(
+            store_pair, self.hass.config.config_dir, cert_pem, key_pem)
+        return {}
+
+    async def _verified(self, conn: dict[str, Any]) -> ConfigFlowResult:
+        """Test the connection with the pair just enrolled, and finish."""
+        problem = await self._check(conn[CONF_HOST], conn[CONF_PORT], *self._pending)
+        if problem:
+            return self.async_show_form(
+                step_id="verify", errors=problem, data_schema=_verify_schema(conn))
+        return self._finish_pending(conn)
+
+    async def async_step_verify(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The certificate is on the controller; only the connection is in doubt.
+
+        Asking again here and not enrolling again matters: every enrollment
+        takes one of the controller's few slots.
+        """
+        if user_input is None:
+            return self.async_show_form(
+                step_id="verify", data_schema=_verify_schema({**self._existing(), **self._discovered}))
+        problem = await self._check(user_input[CONF_HOST], user_input[CONF_PORT], *self._pending)
+        if problem:
+            return self.async_show_form(
+                step_id="verify", errors=problem, data_schema=_verify_schema(user_input))
+        return self._finish_pending(user_input)
+
+    def _finish_pending(self, conn: dict[str, Any]) -> ConfigFlowResult:
+        paths, self._pending = self._pending, None
+        return self._finish({CONF_TRANSPORT: TRANSPORT_SOCKET, CONF_HOST: conn[CONF_HOST],
+                             CONF_PORT: conn[CONF_PORT], CONF_CERT_PATH: paths[0],
+                             CONF_KEY_PATH: paths[1]}, self._existing())
+
+    @callback
+    def async_remove(self) -> None:
+        """A flow that ends without an entry takes its stored certificate with it.
+
+        Called when any flow is removed, finished ones too; a finished flow has
+        already handed its pair to the entry and cleared `_pending`.
+        """
+        if self._pending:
+            self._forget(list(self._pending))
+
+    def _forget(self, paths: list[str]) -> None:
+        """Delete stored files in the background, as a tracked task."""
+        async def remove() -> None:
+            await self.hass.async_add_executor_job(
+                remove_pair, self.hass.config.config_dir, paths)
+
+        self.hass.async_create_task(remove())
 
     async def _connect(
         self, conn: dict[str, Any], existing: dict[str, Any], have_pair: bool
@@ -153,7 +367,7 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
                     _read_uploads, self.hass, cert_id, key_id)
                 validate_pair(cert_pem, key_pem)
             except CertError as err:
-                return {"base": f"{err.reason}_certificate"
+                return {"base": "unreadable_certificate"
                         if err.reason == "unreadable" else err.reason}, {}
             except (OSError, ValueError):
                 return {"base": "unreadable_certificate"}, {}
@@ -184,14 +398,15 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
             return {"base": "unknown"}
         return {}
 
-    def _finish(self, data: dict[str, Any], existing: dict[str, Any] | None = None) -> ConfigFlowResult:
+    def _finish(
+        self, data: dict[str, Any], existing: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         if self.source == SOURCE_RECONFIGURE:
             old = [existing.get(CONF_CERT_PATH), existing.get(CONF_KEY_PATH)] if existing else []
             replaced = [p for p in old if p and p not in (data.get(CONF_CERT_PATH),
                                                           data.get(CONF_KEY_PATH))]
             if replaced:
-                self.hass.async_add_executor_job(
-                    remove_pair, self.hass.config.config_dir, replaced)
+                self._forget(replaced)
             return self.async_update_reload_and_abort(
                 self._get_reconfigure_entry(), data=data, reason="reconfigure_successful")
         return self.async_create_entry(title="i3 Atom", data=data)

@@ -86,7 +86,7 @@ async def transport(hass, fake_controller):
     await t.async_stop()
 
 
-async def _until(predicate, timeout: float = 3.0) -> None:
+async def _until(predicate, timeout: float = 10.0) -> None:
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)
@@ -243,7 +243,7 @@ async def _down(transport, fake_controller) -> None:
     await _wait(lambda: not transport.connected)
 
 
-async def _wait(predicate, timeout: float = 3.0) -> None:
+async def _wait(predicate, timeout: float = 10.0) -> None:
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)

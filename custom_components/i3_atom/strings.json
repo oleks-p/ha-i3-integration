@@ -15,7 +15,7 @@
           "transport": "Connection"
         }
       },
-      "socket": {
+      "upload": {
         "title": "Local connection",
         "description": "The controller's address on your network, and the client certificate and key that are enrolled on it. Upload both files; they are kept privately on this Home Assistant host.",
         "data": {
@@ -28,6 +28,40 @@
           "cert_file": "The .pem or .crt file.",
           "key_file": "The matching .key file. It never leaves this host."
         }
+      },
+      "socket": {
+        "title": "Local connection",
+        "description": "A controller only talks to a client whose certificate it holds. How should this Home Assistant get one?",
+        "menu_options": {
+          "enroll": "Enroll this Home Assistant over Bluetooth",
+          "upload": "Upload a certificate and key I already have"
+        }
+      },
+      "enroll": {
+        "title": "Enroll over Bluetooth",
+        "description": "Home Assistant makes a certificate and puts it on the controller over Bluetooth. The controller's PIN is used once and never saved.",
+        "data": {
+          "host": "Controller address",
+          "port": "Port",
+          "ble_address": "Controller (Bluetooth)",
+          "pin": "Controller PIN",
+          "name": "Name for this key"
+        },
+        "data_description": {
+          "name": "How the key is listed on the controller and in the i3 app."
+        }
+      },
+      "verify": {
+        "title": "Check the connection",
+        "description": "The certificate is on the controller; only the connection could not be made. Check the address and try again. Enrolling again is not needed.",
+        "data": {
+          "host": "Controller address",
+          "port": "Port"
+        }
+      },
+      "discovery_confirm": {
+        "title": "i3 Atom controller found",
+        "description": "A controller answered on the network at {host}. Set up the local connection to it?"
       }
     },
     "error": {
@@ -38,7 +72,11 @@
       "mqtt_missing": "The MQTT integration is not set up. Set it up first, or choose the local connection.",
       "unreadable_certificate": "That is not a usable certificate and key. Upload the PEM certificate and its unencrypted PEM key.",
       "key_mismatch": "That key does not belong to that certificate.",
-      "both_files": "Upload both the certificate and the key."
+      "both_files": "Upload both the certificate and the key.",
+      "pin_refused": "The controller did not accept that PIN. It was tried once and not repeated.",
+      "key_limit": "The controller already holds the most keys it allows. Remove one with the i3 app first.",
+      "ble_failed": "Could not enroll over Bluetooth. Check the controller is in range and try again.",
+      "no_controller_in_range": "No controller is in Bluetooth range of this Home Assistant."
     },
     "abort": {
       "already_configured": "i3 Atom is already set up.",

@@ -6,14 +6,20 @@ else, and the config entry remembers where - so nobody ever types a path.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import os
 import pathlib
 import uuid
 
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 STORAGE = (".storage", "i3_atom")
+#: The name the controller asks a client certificate to carry.
+COMMON_NAME = "Self-Signed ESP32 TCP SSL"
+VALID_YEARS = 10
 
 
 class CertError(Exception):
@@ -75,3 +81,25 @@ def remove_pair(config_dir: str, paths: list[str]) -> None:
         with contextlib.suppress(OSError, ValueError):
             if path.resolve().parent == where:
                 path.unlink(missing_ok=True)
+
+
+def generate_pair() -> tuple[bytes, bytes]:
+    """A new RSA-2048 key and a self-signed certificate for it, both as PEM.
+
+    Made on this host so the private key never leaves it: only the certificate
+    is sent to the controller. Blocking (key generation): run it in an executor.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, COMMON_NAME)])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (x509.CertificateBuilder()
+            .subject_name(name).issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=365 * VALID_YEARS))
+            .sign(key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM),
+            key.private_bytes(serialization.Encoding.PEM,
+                              serialization.PrivateFormat.TraditionalOpenSSL,
+                              serialization.NoEncryption()))

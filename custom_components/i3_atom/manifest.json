@@ -2,6 +2,7 @@
   "domain": "i3_atom",
   "name": "i3 Atom",
   "after_dependencies": [
+    "bluetooth",
     "file_upload",
     "mqtt"
   ],
@@ -15,5 +16,8 @@
   "issue_tracker": "https://github.com/oleks-p/ha-i3-integration/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.7.1"
+  "version": "0.7.1",
+  "zeroconf": [
+    "_i3connect._tcp.local."
+  ]
 }
