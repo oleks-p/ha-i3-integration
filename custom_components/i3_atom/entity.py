@@ -178,6 +178,10 @@ class I3Entity(RestoreEntity):
         them happens: a first version of this tested for None, changed
         nothing, and looked from the outside exactly like no fallback at all.
         """
+        if self._spec.translation_key:
+            site = self._hub.site_names.get((self._spec.platform, self._spec.translation_key))
+            if site:
+                return site
         translated = super().name
         if translated is None or translated is Undefined:
             return self._spec.name

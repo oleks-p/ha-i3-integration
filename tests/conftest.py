@@ -17,6 +17,14 @@ def auto_enable_custom_integrations(enable_custom_integrations):
     yield
 
 
+@pytest.fixture(autouse=True)
+def own_config_dir(hass, tmp_path):
+    """Each test gets its own config folder. The harness's is shared, and a file
+    one test writes there (a site's names, a stored certificate) would otherwise
+    be found by the next."""
+    hass.config.config_dir = str(tmp_path)
+
+
 @pytest.fixture
 async def mqtt_mock(hass: HomeAssistant, mqtt_mock):
     """The harness's MQTT mock, minus the timer it leaves behind.

@@ -9,7 +9,8 @@ import pathlib
 
 PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "i3_atom"
 CORE = ("__init__.py", "config_flow.py", "const.py", "entity.py", "model.py",
-        "transport.py", "transport_mqtt.py", "transport_socket.py")
+        "transport.py", "transport_mqtt.py", "transport_socket.py",
+        "names.py", "certs.py", "ble.py")
 ADAPTERS = sorted(p for p in PACKAGE.glob("*.py") if p.name not in CORE)
 
 

@@ -104,6 +104,7 @@ from .model import (
     heartbeat_topic,
     merge_specs,
 )
+from .names import async_load_names
 from .transport import Message, Transport
 from .transport_mqtt import MqttTransport
 from .transport_socket import SocketTransport
@@ -188,6 +189,8 @@ class Hub:
             c: ControllerHealth(c, timeout_s=t)
             for c, t in _heartbeat_timeouts(conf[CONF_CONTROLLERS]).items()}
         self.payloads: dict[str, str] = {}
+        #: The site's names by (platform, translation key); see names.py.
+        self.site_names: dict[tuple[str, str], str] = {}
         self.owned = Owned()
         self._subscribers: dict[str, set[str]] = {}
         self._listeners: dict[str, list[Callable[[str | None], None]]] = {}
@@ -607,6 +610,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: I3ConfigEntry) -> bool:
         if store is None:
             store = hass.data[DATA_STORE] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         hub = Hub(hass, conf, store, transport)
+        hub.site_names = await async_load_names(hass)
         for spec in _specs(conf):
             hub.add(spec)
         await hub.async_start()
