@@ -70,13 +70,17 @@ from homeassistant.helpers.typing import ConfigType
 from .const import (
     CONF_ALIASES,
     CONF_AREA,
+    CONF_CERT_PATH,
     CONF_CLIENT_ID,
     CONF_CONTROLLERS,
     CONF_ENTITIES,
     CONF_GROUP_BY_CONTROLLER,
     CONF_HEARTBEAT_TIMEOUT,
+    CONF_HOST,
+    CONF_KEY_PATH,
     CONF_OBJECT_ID,
     CONF_OPTIONS,
+    CONF_PORT,
     CONF_READS,
     CONF_REANNOUNCE,
     CONF_SUPPRESS_VENDOR_DISCOVERY,
@@ -84,8 +88,10 @@ from .const import (
     CONF_TRANSPORT,
     CONF_WRITES,
     CONFIG_SCHEMA,  # noqa: F401  - Home Assistant reads this off the module
+    DEFAULT_SOCKET_PORT,
     DOMAIN,
     TRANSPORT_MQTT,
+    TRANSPORT_SOCKET,
 )
 from .model import (
     ControllerHealth,
@@ -100,6 +106,7 @@ from .model import (
 )
 from .transport import Message, Transport
 from .transport_mqtt import MqttTransport
+from .transport_socket import SocketTransport
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -542,7 +549,11 @@ def _build_transport(hass: HomeAssistant, entry: ConfigEntry, conf: ConfigType) 
     kind = entry.data.get(CONF_TRANSPORT, TRANSPORT_MQTT)
     if kind == TRANSPORT_MQTT:
         return MqttTransport(hass, conf[CONF_CLIENT_ID])
-    raise ConfigEntryError(f"transport {kind!r} is not available yet")
+    if kind == TRANSPORT_SOCKET:
+        return SocketTransport(
+            hass, entry.data[CONF_HOST], entry.data.get(CONF_PORT, DEFAULT_SOCKET_PORT),
+            entry.data[CONF_CERT_PATH], entry.data[CONF_KEY_PATH])
+    raise ConfigEntryError(f"unknown transport {kind!r}")
 
 
 @callback

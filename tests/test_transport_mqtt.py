@@ -34,9 +34,8 @@ async def test_publish_is_qos0_not_retained(hass, mqtt_mock):
 async def test_start_without_mqtt_is_not_ready(hass):
     transport = MqttTransport(hass, "i3")
     with patch("custom_components.i3_atom.transport_mqtt.mqtt.async_wait_for_mqtt_client",
-               return_value=False):
-        with pytest.raises(ConfigEntryNotReady):
-            await transport.async_start()
+               return_value=False), pytest.raises(ConfigEntryNotReady):
+        await transport.async_start()
 
 
 async def test_connection_callback_fires_on_status_change(hass, mqtt_mock):

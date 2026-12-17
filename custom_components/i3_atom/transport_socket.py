@@ -9,7 +9,27 @@ matching braces - ignoring any inside a string.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import logging
+import ssl
+from collections.abc import Callable
+
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady, HomeAssistantError
+
+from .transport import Message, as_text
+
+_LOGGER = logging.getLogger(__name__)
+
+#: Between a lost connection and the next attempt, doubling up to the cap.
+BACKOFF_MIN = 1.0
+BACKOFF_MAX = 60.0
+CONNECT_TIMEOUT = 10.0
+#: How long a new connection may take to start sending. The snapshot can begin
+#: several seconds after connecting.
+SNAPSHOT_TIMEOUT = 30.0
 
 #: A message larger than this is not one: it means the framing is lost.
 MAX_BUFFER = 4 * 1024 * 1024
@@ -80,3 +100,200 @@ class MessageSplitter:
         except ValueError:
             return None
         return obj if isinstance(obj, dict) else None
+
+
+def _client_context(cert_path: str, key_path: str) -> ssl.SSLContext:
+    """The context for a controller: it presents our certificate and is not
+    verified. Its certificate is self-signed and the same on every device, so
+    there is nothing to verify it against; what protects the link is that the
+    controller only talks to a client whose certificate it holds."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx
+
+
+async def _open(host: str, port: int, ctx: ssl.SSLContext):
+    async with asyncio.timeout(CONNECT_TIMEOUT):
+        return await asyncio.open_connection(host, port, ssl=ctx)
+
+
+class SocketTransport:
+    client_id = "socket"
+
+    def __init__(
+        self, hass: HomeAssistant, host: str, port: int, cert_path: str, key_path: str
+    ) -> None:
+        self.hass = hass
+        self._host, self._port = host, port
+        self._cert_path, self._key_path = cert_path, key_path
+        self._ctx: ssl.SSLContext | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._task: asyncio.Task | None = None
+        self._subscribers: dict[str, list[Callable[[Message], None]]] = {}
+        self._connection: list[Callable[[bool], None]] = []
+        # The last payload of every topic. The controller sends its whole
+        # state as soon as it is connected, which can be before the hub has
+        # said what it wants; a subscription is given what it missed.
+        self._last: dict[str, str] = {}
+
+    @property
+    def connected(self) -> bool:
+        return self._writer is not None and not self._writer.is_closing()
+
+    async def async_start(self) -> None:
+        try:
+            self._ctx = await self.hass.async_add_executor_job(
+                _client_context, self._cert_path, self._key_path)
+        except (OSError, ssl.SSLError) as exc:
+            raise ConfigEntryError(
+                f"the client certificate or key cannot be read: {exc}") from exc
+        try:
+            reader, self._writer = await _open(self._host, self._port, self._ctx)
+        except (OSError, TimeoutError) as exc:
+            raise ConfigEntryNotReady(
+                f"cannot reach the controller at {self._host}:{self._port}: {exc}") from exc
+        self._task = self.hass.async_create_background_task(
+            self._run(reader), name="i3_atom socket")
+
+    async def async_stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        self._close()
+
+    async def async_subscribe(
+        self, topic: str, callback: Callable[[Message], None]
+    ) -> CALLBACK_TYPE:
+        callbacks = self._subscribers.setdefault(topic, [])
+        callbacks.append(callback)
+        if topic in self._last:
+            self._deliver(callback, Message(topic, self._last[topic]))
+
+        def remove() -> None:
+            if callback in callbacks:
+                callbacks.remove(callback)
+
+        return remove
+
+    async def async_publish(self, topic: str, payload: str) -> None:
+        writer = self._writer
+        if writer is None or writer.is_closing():
+            raise HomeAssistantError("the controller is not connected")
+        writer.write(encode_message(topic, payload))
+        await writer.drain()
+
+    def on_connection(self, callback: Callable[[bool], None]) -> CALLBACK_TYPE:
+        self._connection.append(callback)
+
+        def remove() -> None:
+            if callback in self._connection:
+                self._connection.remove(callback)
+
+        return remove
+
+    # ── the connection ─────────────────────────────────────────────────────
+
+    def _close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+
+    def _tell(self, connected: bool) -> None:
+        for callback in list(self._connection):
+            self._deliver(callback, connected)
+
+    @staticmethod
+    def _deliver(callback: Callable, arg) -> None:
+        try:
+            callback(arg)
+        except Exception:                       # noqa: BLE001 - one bad listener
+            _LOGGER.exception("a listener raised on %r", arg)
+
+    async def _run(self, reader: asyncio.StreamReader) -> None:
+        backoff = BACKOFF_MIN
+        while True:
+            await self._read(reader)
+            self._close()
+            self._tell(False)
+            _LOGGER.warning(
+                "connection to the controller at %s:%s lost; reconnecting",
+                self._host, self._port)
+            while True:
+                await asyncio.sleep(backoff)
+                try:
+                    reader, self._writer = await _open(self._host, self._port, self._ctx)
+                    break
+                except (OSError, TimeoutError) as exc:
+                    _LOGGER.debug("reconnect failed: %s", exc)
+                    backoff = min(backoff * 2, BACKOFF_MAX)
+            backoff = BACKOFF_MIN
+            _LOGGER.info("connection to the controller at %s:%s restored",
+                         self._host, self._port)
+            self._tell(True)
+
+    async def _read(self, reader: asyncio.StreamReader) -> None:
+        """Read until the connection ends, for any reason."""
+        splitter = MessageSplitter()
+        try:
+            while data := await reader.read(65536):
+                for obj in splitter.feed(data):
+                    self._dispatch(obj)
+        except (OSError, ssl.SSLError) as exc:
+            _LOGGER.debug("read ended: %s", exc)
+
+    def _dispatch(self, obj: dict) -> None:
+        topic = obj.get("topic")
+        if not isinstance(topic, str):
+            return
+        raw = obj.get("payload")
+        payload = as_text(raw) if isinstance(raw, str) else json.dumps(raw)
+        self._last[topic] = payload
+        for callback in list(self._subscribers.get(topic, ())):
+            self._deliver(callback, Message(topic, payload))
+
+
+class SocketCheckError(Exception):
+    """A connection that does not work, with the reason a person can act on."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+async def check_socket(host: str, port: int, cert_path: str, key_path: str) -> None:
+    """Connect as the integration would and wait for the controller to speak.
+
+    Reasons: `cannot_connect` (refused, unreachable, timed out), `bad_certificate`
+    (our certificate or key unreadable, or the controller does not accept it),
+    `no_snapshot` (connected, and then nothing arrived).
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        ctx = await loop.run_in_executor(None, _client_context, cert_path, key_path)
+    except (OSError, ssl.SSLError) as exc:
+        raise SocketCheckError("bad_certificate") from exc
+    try:
+        reader, writer = await _open(host, port, ctx)
+    except ssl.SSLError as exc:
+        raise SocketCheckError("bad_certificate") from exc
+    except (OSError, TimeoutError) as exc:
+        raise SocketCheckError("cannot_connect") from exc
+    try:
+        try:
+            async with asyncio.timeout(SNAPSHOT_TIMEOUT):
+                data = await reader.read(65536)
+        except TimeoutError as exc:
+            raise SocketCheckError("no_snapshot") from exc
+        except (OSError, ssl.SSLError) as exc:
+            # TLS 1.3 reports a rejected client certificate on the first read.
+            raise SocketCheckError("bad_certificate") from exc
+        if not data:
+            # Closed straight after the handshake: how a controller treats a
+            # key it does not hold.
+            raise SocketCheckError("bad_certificate")
+    finally:
+        writer.close()

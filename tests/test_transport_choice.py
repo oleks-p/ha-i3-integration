@@ -5,14 +5,18 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.i3_atom import _build_transport
 from custom_components.i3_atom.const import (
+    CONF_CERT_PATH,
     CONF_HOST,
+    CONF_KEY_PATH,
+    CONF_PORT,
     CONF_TRANSPORT,
     DOMAIN,
     TRANSPORT_SOCKET,
 )
 from custom_components.i3_atom.transport_mqtt import MqttTransport
-
+from custom_components.i3_atom.transport_socket import SocketTransport
 from tests.test_integration import RELAY, _conf
 
 
@@ -33,3 +37,12 @@ async def test_the_integration_loads_without_the_mqtt_integration(hass, fake_tra
     assert "mqtt" not in hass.config.components
     assert fake_transport.started
     assert "/devices/socket/events/A1B2/out/9/value" in fake_transport.subscriptions
+
+
+async def test_a_socket_entry_builds_a_socket_transport(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={
+        CONF_TRANSPORT: TRANSPORT_SOCKET, CONF_HOST: "192.0.2.10", CONF_PORT: 12345,
+        CONF_CERT_PATH: "/config/i3/client.pem", CONF_KEY_PATH: "/config/i3/client.key"})
+    transport = _build_transport(hass, entry, _conf(RELAY))
+    assert isinstance(transport, SocketTransport)
+    assert transport.client_id == "socket"
