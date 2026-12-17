@@ -67,6 +67,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
+from .certs import remove_pair
 from .const import (
     CONF_ALIASES,
     CONF_AREA,
@@ -638,6 +639,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: I3ConfigEntry) -> bool:
     if unloaded:
         await hub.async_stop()
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: I3ConfigEntry) -> None:
+    """Take the entry's stored certificate and key with it."""
+    paths = [p for p in (entry.data.get(CONF_CERT_PATH), entry.data.get(CONF_KEY_PATH)) if p]
+    if paths:
+        await hass.async_add_executor_job(remove_pair, hass.config.config_dir, paths)
 
 
 async def async_remove_config_entry_device(

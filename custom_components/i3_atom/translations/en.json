@@ -17,12 +17,16 @@
       },
       "socket": {
         "title": "Local connection",
-        "description": "The controller's address on your network, and the client certificate that was enrolled on it. The certificate and key are files on this Home Assistant host.",
+        "description": "The controller's address on your network, and the client certificate and key that are enrolled on it. Upload both files; they are kept privately on this Home Assistant host.",
         "data": {
           "host": "Controller address",
           "port": "Port",
-          "cert_path": "Client certificate file",
-          "key_path": "Client key file"
+          "cert_file": "Client certificate",
+          "key_file": "Client key"
+        },
+        "data_description": {
+          "cert_file": "The .pem or .crt file.",
+          "key_file": "The matching .key file. It never leaves this host."
         }
       }
     },
@@ -30,9 +34,11 @@
       "cannot_connect": "Nothing answered at that address and port.",
       "bad_certificate": "The controller did not accept this certificate, or the files cannot be read. Check that it is enrolled on the controller.",
       "no_snapshot": "Connected, but the controller sent nothing. Try again in a moment.",
-      "file_not_found": "One of the files does not exist on this host.",
       "unknown": "Something unexpected went wrong; the Home Assistant log has the details.",
-      "mqtt_missing": "The MQTT integration is not set up. Set it up first, or choose the local connection."
+      "mqtt_missing": "The MQTT integration is not set up. Set it up first, or choose the local connection.",
+      "unreadable_certificate": "That is not a usable certificate and key. Upload the PEM certificate and its unencrypted PEM key.",
+      "key_mismatch": "That key does not belong to that certificate.",
+      "both_files": "Upload both the certificate and the key."
     },
     "abort": {
       "already_configured": "i3 Atom is already set up.",

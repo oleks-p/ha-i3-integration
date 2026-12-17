@@ -2,6 +2,7 @@
   "domain": "i3_atom",
   "name": "i3 Atom",
   "after_dependencies": [
+    "file_upload",
     "mqtt"
   ],
   "codeowners": [
