@@ -24,6 +24,7 @@ import voluptuous as vol
 from homeassistant.components.file_upload import process_uploaded_file
 from homeassistant.config_entries import SOURCE_RECONFIGURE, ConfigFlow, ConfigFlowResult
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
     FileSelector,
@@ -39,7 +40,7 @@ from homeassistant.helpers.selector import (
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from . import DATA_YAML
-from .ble import SERVICE, BleError, KeyLimit, PinRefused, enroll_over_ble
+from .ble import SERVICE, BleError, KeyLimit, PinRefused, enroll_over_ble, new_uuid
 from .certs import CertError, generate_pair, remove_pair, store_pair, validate_pair
 from .const import (
     CONF_CERT_PATH,
@@ -169,6 +170,12 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovered: dict[str, Any] = {}
         #: A pair that is already on the controller but not yet in an entry.
         self._pending: tuple[str, str] | None = None
+        #: The certificate being enrolled, kept from before it is sent: a lost
+        #: reply does not mean it did not land, and the next attempt must offer
+        #: the same one under the same id rather than take another slot.
+        self._attempt: dict[str, Any] | None = None
+        self._busy = False                      # an enrollment is in flight
+        self._removed = False                   # the dialog was closed
 
     # ── how the flow starts ────────────────────────────────────────────────
 
@@ -230,7 +237,7 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_show_form(
                 step_id=step_id, data_schema=_transport_schema(TRANSPORT_MQTT),
                 errors={"base": "mqtt_missing"})
-        return self._finish({CONF_TRANSPORT: TRANSPORT_MQTT})
+        return self._finish({CONF_TRANSPORT: TRANSPORT_MQTT}, self._existing())
 
     # ── the local connection: enroll, or upload ────────────────────────────
 
@@ -269,9 +276,19 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is None and not devices:
             errors["base"] = "no_controller_in_range"
         if user_input is not None:
-            errors = await self._enroll(user_input)
-            if not errors:
-                return await self._verified(user_input)
+            if self._busy:
+                # Nothing stops a second submission reaching a step that is
+                # still waiting on Bluetooth, and it would enroll twice.
+                return self.async_show_form(
+                    step_id="enroll", errors={"base": "busy"},
+                    data_schema=_enroll_schema(user_input, devices))
+            self._busy = True
+            try:
+                errors = await self._enroll(user_input)
+                if not errors:
+                    return await self._verified(user_input)
+            finally:
+                self._busy = False
         return self.async_show_form(
             step_id="enroll", errors=errors,
             data_schema=_enroll_schema(user_input or defaults, devices))
@@ -280,31 +297,53 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
         """Make a pair here, put its certificate on the controller, keep the pair.
 
         The PIN is passed through and never stored or logged. A refused PIN is
-        reported and not retried; nothing is stored unless the controller took
-        the certificate.
+        reported and not retried. The pair is kept from before the certificate
+        is sent until it is stored, so that an attempt that fails ambiguously
+        (the reply lost, the link dropped) is repeated with the SAME certificate
+        and id, which a controller that did take it recognizes.
         """
-        cert_pem, key_pem = await self.hass.async_add_executor_job(generate_pair)
+        if self._attempt is None:
+            cert_pem, key_pem = await self.hass.async_add_executor_job(generate_pair)
+            self._attempt = {"cert": cert_pem, "key": key_pem, "uuid": new_uuid()}
+        attempt = self._attempt
         try:
             async with _ble_connect(self.hass, conn[CONF_BLE_ADDRESS]) as client:
                 await enroll_over_ble(client, conn[CONF_PIN], conn[CONF_KEY_NAME],
-                                      cert_pem.decode())
-        except PinRefused:
-            return {"base": "pin_refused"}
-        except KeyLimit:
-            return {"base": "key_limit"}
+                                      attempt["cert"].decode(), uuid=attempt["uuid"])
+        except (PinRefused, KeyLimit) as err:
+            self._attempt = None                # it never got as far as enrolling
+            return {"base": "pin_refused" if isinstance(err, PinRefused) else "key_limit"}
         except (BleError, TimeoutError, OSError):
             _LOGGER.debug("enrollment over Bluetooth failed", exc_info=True)
             return {"base": "ble_failed"}
         except Exception:                       # noqa: BLE001 - a form, not a traceback
             _LOGGER.exception("enrollment over Bluetooth failed unexpectedly")
             return {"base": "unknown"}
-        self._pending = await self.hass.async_add_executor_job(
-            store_pair, self.hass.config.config_dir, cert_pem, key_pem)
+        try:
+            paths = await self.hass.async_add_executor_job(
+                store_pair, self.hass.config.config_dir, attempt["cert"], attempt["key"])
+        except OSError:
+            _LOGGER.exception("the enrolled certificate could not be stored")
+            return {"base": "store_failed"}     # kept: the next attempt finds it listed
+        self._attempt = None
+        await self._unless_closed(paths)
+        self._pending = paths
         return {}
+
+    async def _unless_closed(self, paths: tuple[str, str] | None = None) -> None:
+        """After anything that waited: if the dialog was closed meanwhile, take
+        back what was stored for it and stop. Home Assistant has already
+        removed the flow, so nothing else will."""
+        if self._removed:
+            if paths:
+                await self.hass.async_add_executor_job(
+                    remove_pair, self.hass.config.config_dir, list(paths))
+            raise AbortFlow("flow_removed")
 
     async def _verified(self, conn: dict[str, Any]) -> ConfigFlowResult:
         """Test the connection with the pair just enrolled, and finish."""
         problem = await self._check(conn[CONF_HOST], conn[CONF_PORT], *self._pending)
+        await self._unless_closed(self._pending)
         if problem:
             return self.async_show_form(
                 step_id="verify", errors=problem, data_schema=_verify_schema(conn))
@@ -322,6 +361,7 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_show_form(
                 step_id="verify", data_schema=_verify_schema({**self._existing(), **self._discovered}))
         problem = await self._check(user_input[CONF_HOST], user_input[CONF_PORT], *self._pending)
+        await self._unless_closed(self._pending)
         if problem:
             return self.async_show_form(
                 step_id="verify", errors=problem, data_schema=_verify_schema(user_input))
@@ -340,6 +380,7 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
         Called when any flow is removed, finished ones too; a finished flow has
         already handed its pair to the entry and cleared `_pending`.
         """
+        self._removed = True
         if self._pending:
             self._forget(list(self._pending))
 
@@ -373,12 +414,14 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
                 return {"base": "unreadable_certificate"}, {}
             stored = await self.hass.async_add_executor_job(
                 store_pair, self.hass.config.config_dir, cert_pem, key_pem)
+            await self._unless_closed(stored)
             paths = stored
         elif cert_id or key_id or not have_pair:
             return {"base": "both_files"}, {}
         else:
             paths = (existing[CONF_CERT_PATH], existing[CONF_KEY_PATH])
         problem = await self._check(conn[CONF_HOST], conn[CONF_PORT], *paths)
+        await self._unless_closed(stored)
         if problem:
             if stored:
                 await self.hass.async_add_executor_job(

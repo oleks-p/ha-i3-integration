@@ -172,6 +172,14 @@ removed with the entry.
   Assistant in a container that cannot see the adapter - after enrolling with
   any tool that can.
 
+Two things worth knowing about enrolling. If the controller takes the
+certificate but the reply is lost, trying again offers the same certificate and
+id, so it is recognized and no second slot is used. And if the setup is closed
+after the controller took a certificate but before it was saved, that key stays
+on the controller under the name you gave it; remove it with the i3 app.
+While the PIN is being sent, Bluetooth debug logging is switched down so the
+PIN does not appear in the log.
+
 One controller only: the connection is made to a single address.
 
 ## Configuration

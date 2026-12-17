@@ -48,6 +48,8 @@ class FakeController:
     async def write_gatt_char(self, char, data, response=True):
         assert char == ble.WRITE_CHAR
         frame = bytes(data)
+        logging.getLogger("bleak.backends.bluezdbus.client").debug(
+            "Write Characteristic %s | %s: %s", char, "x", frame)
         ftype, fc, _seq, length = frame[0], frame[1], frame[2], frame[3]
         assert ftype == (ble.SUBTYPE_CUSTOM << 2 | ble.PKG_DATA)
         body = frame[4:4 + length]
@@ -185,3 +187,56 @@ async def test_the_pin_never_reaches_a_log(caplog):
     controller = FakeController()
     await ble.enroll_over_ble(controller, PIN, "Home Assistant", CERT)
     assert PIN not in caplog.text
+
+
+async def test_a_key_id_already_on_the_controller_is_not_enrolled_again():
+    """The first attempt may have landed and only its reply been lost."""
+    controller = FakeController(keys=[("homekey0000001", "Home"), ("lostreply00001", "Home Assistant")])
+    got = await ble.enroll_over_ble(
+        controller, PIN, "Home Assistant", CERT, uuid="lostreply00001")
+    assert got == "lostreply00001"
+    assert controller.enrolled == []
+
+
+async def test_an_enrollment_goes_in_under_the_id_it_was_given():
+    controller = FakeController()
+    got = await ble.enroll_over_ble(controller, PIN, "Home Assistant", CERT, uuid="chosenid000001")
+    assert got == "chosenid000001"
+    assert controller.enrolled[0][0] == "chosenid000001"
+
+
+async def test_whatever_goes_wrong_on_the_link_is_a_ble_error():
+    class Broken(FakeController):
+        async def write_gatt_char(self, char, data, response=True):
+            raise RuntimeError("the link dropped")
+
+    with pytest.raises(ble.BleError):
+        await ble.enroll_over_ble(Broken(), PIN, "Home Assistant", CERT)
+
+
+async def test_a_garbled_key_list_is_a_ble_error_not_an_index_error():
+    class Garbled(FakeController):
+        def _handle(self, message):
+            if message[0] == ble.LIST_KEYS:
+                self.locked = False
+                self._reply(bytes([ble.LIST_KEYS, 3, 200]))      # claims 3 keys, has none
+            else:
+                super()._handle(message)
+
+    with pytest.raises(ble.BleError):
+        await ble.enroll_over_ble(Garbled(), PIN, "Home Assistant", CERT)
+
+
+async def test_the_pin_stays_out_of_bleaks_own_debug_log(caplog):
+    """bleak logs every payload it writes at DEBUG, and the unlock frame is the
+    PIN in plain text: the logger is quieted for that write only."""
+    caplog.set_level(logging.DEBUG)
+    bleak_log = logging.getLogger("bleak")
+    bleak_log.setLevel(logging.DEBUG)
+    try:
+        await ble.enroll_over_ble(FakeController(), PIN, "Home Assistant", CERT)
+        assert PIN.encode() not in caplog.text.encode()
+        assert f"{PIN.encode()}" not in caplog.text
+        assert bleak_log.level == logging.DEBUG                   # and put back
+    finally:
+        bleak_log.setLevel(logging.NOTSET)

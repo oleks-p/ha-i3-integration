@@ -15,6 +15,7 @@ to acquire it explicitly: that call crashed `bluetoothd` on a Raspberry Pi.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import secrets
 
@@ -40,6 +41,31 @@ for _i in range(256):
     for _ in range(8):
         _c = ((_c << 1) ^ 0x1021) if _c & 0x8000 else (_c << 1)
     _CRC_TABLE.append(_c & 0xFFFF)
+
+
+#: Loggers that write out the payload of every GATT write when set to DEBUG.
+#: The unlock frame is the PIN as plain text.
+_CHATTY = ("bleak", "habluetooth", "bleak_retry_connector")
+
+
+@contextlib.contextmanager
+def _without_payload_logging():
+    """Keep what is written out of the log for the length of a block.
+
+    bleak's BlueZ backend logs each characteristic write at DEBUG, so someone
+    troubleshooting Bluetooth would otherwise find the controller's PIN in
+    their log file. Levels are put back exactly as they were.
+    """
+    loggers = [logging.getLogger(name) for name in _CHATTY]
+    saved = [(lg, lg.level) for lg in loggers]
+    for lg in loggers:
+        if lg.getEffectiveLevel() < logging.INFO:
+            lg.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        for lg, level in saved:
+            lg.setLevel(level)
 
 
 class BleError(Exception):
@@ -186,29 +212,39 @@ class _Session:
 
 
 async def enroll_over_ble(client, pin: str | None, name: str, cert_pem: str,
-                          *, timeout: float = 10.0) -> str:
+                          *, uuid: str | None = None, timeout: float = 10.0) -> str:
     """Enroll `cert_pem` on the controller `client` is connected to; return its key id.
 
     `client` is a connected bleak-style client. With a PIN the controller is
     unlocked first, once. Refuses a private key in the certificate text, and a
     controller that already holds the most keys it may.
+
+    `uuid` is the key's identifier, chosen by the caller so that it can be asked
+    about again: an enrollment whose reply was lost may still have landed, and
+    a controller that already lists this id is left alone and not given a second
+    key. Every enrollment takes one of its few slots.
+
+    Whatever goes wrong on the link is raised as a BleError.
     """
     if "BEGIN CERTIFICATE" not in cert_pem or "PRIVATE KEY" in cert_pem:
         raise ValueError("cert_pem must be a PEM certificate and nothing else")
     session = _Session(client, timeout)
-    await session.start()
     try:
+        await session.start()
         if pin is not None:
-            await session.send(unlock_message(pin))
+            with _without_payload_logging():
+                await session.send(unlock_message(pin))
             data = await session.reply(UNLOCK)
             if data is None:
                 raise EnrollFailed("the controller did not answer")
             if len(data) != 2 or data[1] != 0:
                 raise PinRefused("the controller did not accept the PIN")
         before = await session.keys()
+        if uuid is not None and any(u == uuid for u, _ in before):
+            return uuid                      # it landed the first time
         if len(before) >= MAX_KEYS:
             raise KeyLimit(f"the controller already holds {len(before)} keys")
-        uuid = new_uuid()
+        uuid = uuid or new_uuid()
         await session.send(enroll_message(uuid, name, cert_pem))
         data = await session.reply(ENROLL)
         if data is None or len(data) != 2 or data[1] != 0:
@@ -216,6 +252,10 @@ async def enroll_over_ble(client, pin: str | None, name: str, cert_pem: str,
         if not any(u == uuid for u, _ in await session.keys()):
             raise EnrollFailed("the controller accepted it but does not list it")
         return uuid
+    except (BleError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        raise BleError(f"the link to the controller failed: {type(exc).__name__}") from exc
     finally:
         if getattr(client, "is_connected", False):
             try:

@@ -37,7 +37,8 @@ def _read(path: str) -> dict[tuple[str, str], str] | None:
             for key, value in keys.items()
             if isinstance(value, dict) and isinstance(value.get("name"), str)
         }
-    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, AttributeError, TypeError,
+            RecursionError) as exc:
         _LOGGER.error("the site's names in %s cannot be used: %s", file, exc)
         return None
 

@@ -481,3 +481,123 @@ async def test_discovery_without_yaml_is_not_offered(hass, mqtt_mock):
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "zeroconf"}, data=info)
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "yaml_missing"
+
+
+# ── an enrollment must never cost a second slot, nor leave a key behind ─────
+
+async def test_a_lost_reply_is_retried_with_the_same_key_and_not_a_new_one(
+    hass, yaml_present, bluetooth_present, ble_link, fake_transport
+):
+    """The controller may have taken the certificate and only the reply been
+    lost. Resubmitting must offer the same certificate under the same id, so
+    that a controller which did take it is recognized and not given another."""
+    from custom_components.i3_atom.ble import EnrollFailed
+    ble_link.side_effect = [EnrollFailed("no reply"), "newkeyid0000001"]
+    result = await _to_enroll_form(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert result["errors"] == {"base": "ble_failed"}
+    assert _stored(hass) == []                              # not stored: not known to be on it
+    with patch(CHECK, AsyncMock()):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    first, second = ble_link.await_args_list
+    assert first.args[3] == second.args[3]                  # the same certificate
+    assert first.kwargs["uuid"] == second.kwargs["uuid"]    # under the same id
+    assert pathlib.Path(result["data"][CONF_CERT_PATH]).read_text() == first.args[3]
+
+
+async def test_a_refused_pin_starts_the_next_attempt_afresh(
+    hass, yaml_present, bluetooth_present, ble_link, fake_transport
+):
+    """A refused PIN never reached the enrollment: nothing is on the controller."""
+    from custom_components.i3_atom.ble import PinRefused
+    ble_link.side_effect = [PinRefused("no"), "newkeyid0000001"]
+    result = await _to_enroll_form(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    with patch(CHECK, AsyncMock()):
+        await hass.config_entries.flow.async_configure(result["flow_id"], _enroll_input())
+    first, second = ble_link.await_args_list
+    assert first.args[3] != second.args[3]
+
+
+async def test_a_second_submission_while_one_is_running_is_turned_away(
+    hass, yaml_present, bluetooth_present, ble_link, fake_transport
+):
+    import asyncio
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return "newkeyid0000001"
+
+    ble_link.side_effect = slow
+    result = await _to_enroll_form(hass)
+    flow_id = result["flow_id"]
+    with patch(CHECK, AsyncMock()):
+        first = asyncio.create_task(
+            hass.config_entries.flow.async_configure(flow_id, _enroll_input()))
+        await started.wait()
+        second = await hass.config_entries.flow.async_configure(flow_id, _enroll_input())
+        release.set()
+        done = await first
+    assert second["errors"] == {"base": "busy"}
+    assert done["type"] is FlowResultType.CREATE_ENTRY
+    assert ble_link.await_count == 1
+
+
+async def test_closing_the_dialog_during_an_enrollment_leaves_no_key_behind(
+    hass, yaml_present, bluetooth_present, ble_link
+):
+    from homeassistant.data_entry_flow import UnknownFlow
+    result = await _to_enroll_form(hass)
+    flow_id = result["flow_id"]
+
+    async def close_then_succeed(*_args, **_kwargs):
+        hass.config_entries.flow.async_abort(flow_id)           # the user closes the dialog
+        return "newkeyid0000001"
+
+    ble_link.side_effect = close_then_succeed
+    with contextlib.suppress(UnknownFlow), patch(CHECK, AsyncMock()):
+        await hass.config_entries.flow.async_configure(flow_id, _enroll_input())
+    await hass.async_block_till_done()
+    assert _stored(hass) == []
+    assert hass.config_entries.async_entries(DOMAIN) == []
+
+
+async def test_closing_the_dialog_during_the_connection_test_leaves_no_key_behind(
+    hass, yaml_present, pair
+):
+    from homeassistant.data_entry_flow import UnknownFlow
+    result = await _to_socket_step(hass)
+    flow_id = result["flow_id"]
+
+    async def close_then_pass(*_args, **_kwargs):
+        hass.config_entries.flow.async_abort(flow_id)
+
+    with contextlib.suppress(UnknownFlow), patch(CHECK, AsyncMock(side_effect=close_then_pass)):
+        await hass.config_entries.flow.async_configure(flow_id, _socket_input(pair))
+    await hass.async_block_till_done()
+    assert _stored(hass) == []
+
+
+async def test_switching_back_to_mqtt_removes_the_stored_certificate(
+    hass, setup_i3, pair, fake_transport
+):
+    entry = await _socket_entry(hass, setup_i3, pair, fake_transport)
+    assert len(_stored(hass)) == 2
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_TRANSPORT: TRANSPORT_MQTT})
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert _stored(hass) == []
+
+
+def test_a_discovered_controller_is_titled_by_its_address():
+    import json
+    strings = json.loads(
+        (pathlib.Path(__file__).parent.parent / "custom_components" / "i3_atom" / "strings.json")
+        .read_text())
+    assert "{host}" in strings["config"]["flow_title"]

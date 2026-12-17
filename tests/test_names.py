@@ -81,3 +81,11 @@ async def test_reloading_picks_up_an_edited_file(hass, setup_i3):
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert _friendly(hass) == "After"
+
+
+async def test_a_deeply_nested_file_does_not_stop_setup(hass, setup_i3):
+    where = pathlib.Path(hass.config.path("i3_atom", "names"))
+    where.mkdir(parents=True, exist_ok=True)
+    (where / "en.json").write_text("[" * 200000)
+    await setup_i3(_conf(KEYED))
+    assert _friendly(hass) == "Hall sconce"

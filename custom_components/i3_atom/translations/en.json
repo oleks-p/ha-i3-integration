@@ -76,14 +76,18 @@
       "pin_refused": "The controller did not accept that PIN. It was tried once and not repeated.",
       "key_limit": "The controller already holds the most keys it allows. Remove one with the i3 app first.",
       "ble_failed": "Could not enroll over Bluetooth. Check the controller is in range and try again.",
-      "no_controller_in_range": "No controller is in Bluetooth range of this Home Assistant."
+      "no_controller_in_range": "No controller is in Bluetooth range of this Home Assistant.",
+      "busy": "An enrollment is already running. Wait for it to finish.",
+      "store_failed": "The controller took the certificate but it could not be saved on this host. Submit again to save it; the controller is not asked twice."
     },
     "abort": {
       "already_configured": "i3 Atom is already set up.",
       "single_instance_allowed": "i3 Atom is already set up.",
       "yaml_missing": "Add an `i3_atom:` block to configuration.yaml and restart Home Assistant first; it holds the entity list.",
-      "reconfigure_successful": "The connection was updated."
-    }
+      "reconfigure_successful": "The connection was updated.",
+      "flow_removed": "The setup was closed."
+    },
+    "flow_title": "i3 Atom at {host}"
   },
   "selector": {
     "transport": {
