@@ -47,15 +47,8 @@ import time
 from collections.abc import Callable
 from datetime import timedelta
 
-from homeassistant.components import mqtt
-from homeassistant.components.mqtt.const import (
-    CONF_DISCOVERY_PREFIX,
-    DEFAULT_DISCOVERY,
-    DEFAULT_PREFIX,
-)
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.const import (
-    CONF_DISCOVERY,
     CONF_ICON,
     CONF_ID,
     CONF_NAME,
@@ -65,7 +58,7 @@ from homeassistant.const import (
     SERVICE_RELOAD,
 )
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
@@ -103,6 +96,8 @@ from .model import (
     heartbeat_topic,
     merge_specs,
 )
+from .transport import Message, Transport
+from .transport_mqtt import MqttTransport
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -162,11 +157,17 @@ class Hub:
     back over a value that had just been commanded.
     """
 
-    def __init__(self, hass: HomeAssistant, conf: ConfigType, store: Store) -> None:
+    def __init__(
+        self, hass: HomeAssistant, conf: ConfigType, store: Store, transport: Transport
+    ) -> None:
         self.hass = hass
-        self.client_id: str = conf[CONF_CLIENT_ID]
-        self.suppress_discovery: bool = conf[CONF_SUPPRESS_VENDOR_DISCOVERY]
-        self.reannounce: bool = conf[CONF_REANNOUNCE]
+        self.transport = transport
+        # Both only mean something on MQTT: a controller publishes retained
+        # discovery to a broker, and is asked to re-announce by a publish to
+        # a topic. Over the local socket it sends everything on connect.
+        is_mqtt = isinstance(transport, MqttTransport)
+        self.suppress_discovery: bool = conf[CONF_SUPPRESS_VENDOR_DISCOVERY] and is_mqtt
+        self.reannounce: bool = conf[CONF_REANNOUNCE] and is_mqtt
         self.group_by_controller: bool = conf[CONF_GROUP_BY_CONTROLLER]
         self.specs: dict[str, EntitySpec] = {}
         # Every declared controller up front, so its configured timeout holds;
@@ -234,22 +235,22 @@ class Hub:
 
         for point in self._subscribers:
             self._unsubscribe.append(
-                await mqtt.async_subscribe(
-                    self.hass, event_topic(self.client_id, point),
-                    self._make_point_handler(point), qos=0)
+                await self.transport.async_subscribe(
+                    event_topic(self.transport.client_id, point),
+                    self._make_point_handler(point))
             )
         for controller in self.controllers:
             self._unsubscribe.append(
-                await mqtt.async_subscribe(
-                    self.hass, heartbeat_topic(self.client_id, controller),
-                    self._make_heartbeat_handler(controller), qos=0)
+                await self.transport.async_subscribe(
+                    heartbeat_topic(self.transport.client_id, controller),
+                    self._make_heartbeat_handler(controller))
             )
         prefix = self._watched_discovery_prefix()
         if prefix is not None:
             for topic in discovery_topics(prefix):
                 self._unsubscribe.append(
-                    await mqtt.async_subscribe(
-                        self.hass, topic, self._on_vendor_discovery, qos=1)
+                    await self.transport.async_subscribe_raw(
+                        topic, self._on_vendor_discovery, qos=1)
                 )
         self._unsubscribe.append(
             async_track_time_interval(self.hass, self._check_liveness, LIVENESS_TICK))
@@ -257,8 +258,8 @@ class Hub:
             async_track_time_interval(self.hass, self._save_memory_soon, MEMORY_REFRESH))
         if self.reannounce:
             self._unsubscribe.append(
-                mqtt.async_subscribe_connection_status(self.hass, self._on_connection))
-            if mqtt.is_connected(self.hass):
+                self.transport.on_connection(self._on_connection))
+            if self.transport.connected:
                 self._request_reannounce(self.controllers)
 
     async def async_stop(self) -> None:
@@ -276,13 +277,14 @@ class Hub:
             self._reannounce_handle()
             self._reannounce_handle = None
         await self._store.async_save(self._memory_snapshot())
+        await self.transport.async_stop()
 
     # ── incoming ───────────────────────────────────────────────────────────
 
     def _make_point_handler(self, point: str):
         @callback
         def handle(msg) -> None:
-            payload = _as_text(msg.payload)
+            payload = msg.payload
             if not payload:
                 # A zero-length publish asks the controller to re-announce -
                 # ours, with `reannounce` on, or anybody's. It carries no value,
@@ -301,7 +303,7 @@ class Hub:
         def handle(msg) -> None:
             health = self.controllers[controller]
             first = health.last_uptime is None
-            restarted = health.saw_heartbeat(_as_text(msg.payload), _now(), _wall())
+            restarted = health.saw_heartbeat(msg.payload, _now(), _wall())
             if restarted:
                 # Logged rather than acted on: a restored value is still the
                 # best answer available, and discarding it would put entities
@@ -363,18 +365,14 @@ class Hub:
         """
         if not self.suppress_discovery:
             return None
-        entries = self.hass.config_entries.async_entries(mqtt.DOMAIN)
-        if not entries:
-            return None
-        conf = {**entries[0].data, **entries[0].options}
-        if not conf.get(CONF_DISCOVERY, DEFAULT_DISCOVERY):
+        prefix = self.transport.discovery_prefix()
+        if prefix is None:
             _LOGGER.debug("MQTT discovery is off; no duplicates to suppress")
-            return None
-        return conf.get(CONF_DISCOVERY_PREFIX, DEFAULT_PREFIX)
+        return prefix
 
     @callback
-    def _on_vendor_discovery(self, msg) -> None:
-        raw = _as_text(msg.payload)
+    def _on_vendor_discovery(self, msg: Message) -> None:
+        raw = msg.payload
         if not raw:
             return                      # already removed; do not answer a delete
         try:
@@ -385,7 +383,7 @@ class Hub:
             return
         _LOGGER.info("removing the controller's duplicate discovery at %s", msg.topic)
         self.hass.async_create_task(
-            mqtt.async_publish(self.hass, msg.topic, "", qos=1, retain=True))
+            self.transport.async_publish_raw(msg.topic, "", qos=1, retain=True))
 
     @callback
     def seed(self, point: str, payload: str, source: str) -> None:
@@ -448,8 +446,8 @@ class Hub:
         points = [p for p in self._subscribers if controller_of(p) in controllers]
         for point in points:
             try:
-                await mqtt.async_publish(
-                    self.hass, event_topic(self.client_id, point), "", qos=0, retain=False)
+                await self.transport.async_publish(
+                    event_topic(self.transport.client_id, point), "")
             except HomeAssistantError as exc:
                 _LOGGER.debug("re-announce request not sent: %s", exc)
                 return
@@ -489,9 +487,8 @@ class Hub:
         point = spec.writes.get(role)
         if point is None:
             raise KeyError(f"{spec.unique_id} has no write role {role!r}")
-        return mqtt.async_publish(
-            self.hass, command_topic(self.client_id, point), payload,
-            qos=0, retain=False)
+        return self.transport.async_publish(
+            command_topic(self.transport.client_id, point), payload)
 
 
 def _heartbeat_timeouts(controllers: list[dict]) -> dict[str, int]:
@@ -514,12 +511,6 @@ def _heartbeat_timeouts(controllers: list[dict]) -> dict[str, int]:
             timeout = max(previous, timeout)
         timeouts[cid] = timeout
     return timeouts
-
-
-def _as_text(payload) -> str:
-    if isinstance(payload, bytes):
-        return payload.decode("utf-8", "replace").strip()
-    return str(payload).strip()
 
 
 def _specs(conf: ConfigType) -> list[EntitySpec]:
@@ -585,13 +576,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: I3ConfigEntry) -> bool:
         raise ConfigEntryError(
             "configuration.yaml has no i3_atom: block; add it back, or delete "
             "this entry to remove the integration")
-    if not await mqtt.async_wait_for_mqtt_client(hass):
-        raise ConfigEntryNotReady("the MQTT integration is not available")
+    transport = MqttTransport(hass, conf[CONF_CLIENT_ID])
+    await transport.async_start()
 
     store = hass.data.get(DATA_STORE)
     if store is None:
         store = hass.data[DATA_STORE] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
-    hub = Hub(hass, conf, store)
+    hub = Hub(hass, conf, store, transport)
     for spec in _specs(conf):
         hub.add(spec)
     await hub.async_start()

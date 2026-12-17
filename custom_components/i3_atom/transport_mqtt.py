@@ -10,7 +10,7 @@ from homeassistant.components.mqtt.const import (
     DEFAULT_PREFIX,
 )
 from homeassistant.const import CONF_DISCOVERY
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .transport import Message, as_text
@@ -46,10 +46,11 @@ class MqttTransport:
     # ── what only MQTT has: quality of service, retained messages, discovery ──
 
     async def async_subscribe_raw(
-        self, topic: str, callback: Callable[[Message], None], qos: int
+        self, topic: str, handler: Callable[[Message], None], qos: int
     ) -> CALLBACK_TYPE:
+        @callback
         def handle(msg) -> None:
-            callback(Message(msg.topic, as_text(msg.payload)))
+            handler(Message(msg.topic, as_text(msg.payload)))
 
         return await mqtt.async_subscribe(self.hass, topic, handle, qos=qos)
 
