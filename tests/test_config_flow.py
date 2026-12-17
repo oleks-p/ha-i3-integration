@@ -153,3 +153,26 @@ async def test_finishing_the_flow_by_hand_closes_the_offer(hass, yaml_present):
         result["flow_id"], {CONF_TRANSPORT: TRANSPORT_MQTT})
     await hass.async_block_till_done()
     assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+
+async def test_an_unexpected_error_while_checking_is_unknown_not_a_crash(
+    hass, yaml_present, files
+):
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_TRANSPORT: TRANSPORT_SOCKET})
+    with patch(CHECK, AsyncMock(side_effect=RuntimeError("surprise"))):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], _socket_input(files))
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "unknown"}
+
+
+async def test_choosing_mqtt_without_the_mqtt_integration_is_refused(hass):
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: _conf(RELAY)})
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_TRANSPORT: TRANSPORT_MQTT})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "mqtt_missing"}
+    assert hass.config_entries.async_entries(DOMAIN) == []

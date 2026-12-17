@@ -5,7 +5,7 @@ import asyncio
 import json
 
 import pytest
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 
 from custom_components.i3_atom import transport_socket
 from custom_components.i3_atom.transport import Message
@@ -74,6 +74,7 @@ def quick_backoff(monkeypatch):
     monkeypatch.setattr(transport_socket, "BACKOFF_MIN", 0.01)
     monkeypatch.setattr(transport_socket, "BACKOFF_MAX", 0.05)
     monkeypatch.setattr(transport_socket, "START_GRACE", 0.2)
+    monkeypatch.setattr(transport_socket, "PUBLISH_WAIT", 0.3)
 
 
 @pytest.fixture
@@ -233,5 +234,103 @@ async def test_a_controller_that_keeps_closing_is_asked_less_and_less_often(
         await asyncio.sleep(1.5)
         # 0.05 s forever would be about thirty connections.
         assert fake_controller.connections <= 10
+    finally:
+        await t.async_stop()
+
+
+async def _down(transport, fake_controller) -> None:
+    await fake_controller.stop()
+    await _wait(lambda: not transport.connected)
+
+
+async def _wait(predicate, timeout: float = 3.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+
+async def test_publishing_with_no_link_fails_as_a_home_assistant_error(transport, fake_controller):
+    await _down(transport, fake_controller)
+    with pytest.raises(HomeAssistantError):
+        await transport.async_publish(COMMAND, "1")
+
+
+async def test_a_command_waits_for_the_link_to_come_back(transport, fake_controller):
+    await _down(transport, fake_controller)
+    task = asyncio.create_task(transport.async_publish(COMMAND, "1"))
+    await asyncio.sleep(0.1)
+    await fake_controller.restart()
+    await task
+    await _wait(lambda: fake_controller.received)
+    assert json.loads(fake_controller.received[0])["payload"] == "1"
+
+
+async def test_a_write_that_fails_is_a_home_assistant_error_not_an_os_error(transport):
+    class Dead:
+        def write(self, data): ...
+        async def drain(self): raise ConnectionResetError("reset")
+        def is_closing(self): return False
+        def close(self): ...
+
+    transport._writer = Dead()
+    with pytest.raises(HomeAssistantError):
+        await transport.async_publish(COMMAND, "1")
+
+
+async def test_an_unexpected_error_in_the_reader_means_reconnect_not_silence(
+    transport, fake_controller, monkeypatch
+):
+    seen: list[Message] = []
+    await transport.async_subscribe(VALUE, seen.append)
+    real_feed = MessageSplitter.feed
+    calls = {"n": 0}
+
+    def flaky(self, data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("surprise")
+        return real_feed(self, data)
+
+    monkeypatch.setattr(MessageSplitter, "feed", flaky)
+    await fake_controller.send(_frame(VALUE, "0"))
+    await _wait(lambda: fake_controller.connections == 2)
+    await fake_controller.send(_frame(VALUE, "1"))
+    await _wait(lambda: seen)
+    assert seen[-1].payload == "1"
+
+
+async def test_stopping_during_the_reconnect_stops_the_connecting(
+    transport, fake_controller
+):
+    await _down(transport, fake_controller)
+    await transport.async_stop()
+    await fake_controller.restart()
+    await asyncio.sleep(0.2)
+    assert fake_controller.connections == 1          # only the first, never a second
+
+
+def test_a_frame_that_never_closes_is_reported_not_buffered_for_ever(monkeypatch):
+    monkeypatch.setattr(transport_socket, "MAX_BUFFER", 64)
+    splitter = MessageSplitter()
+    assert splitter.feed(b'{"a":"' + b"x" * 100) == []
+    assert splitter.overflowed is True
+
+
+async def test_a_lost_frame_boundary_means_a_fresh_connection(
+    transport, fake_controller, monkeypatch
+):
+    monkeypatch.setattr(transport_socket, "MAX_BUFFER", 64)
+    await fake_controller.send(b'{"a":"' + b"x" * 100)
+    await _wait(lambda: fake_controller.connections == 2)
+
+
+async def test_a_link_that_goes_silent_is_replaced(hass, fake_controller, monkeypatch):
+    """A router that drops a connection without a word: only silence tells."""
+    monkeypatch.setattr(transport_socket, "IDLE_TIMEOUT", 0.6)   # past START_GRACE
+    t = SocketTransport(hass, "127.0.0.1", fake_controller.port,
+                        fake_controller.cert_path, fake_controller.key_path)
+    await t.async_start()
+    try:
+        await _wait(lambda: fake_controller.connections >= 2)
     finally:
         await t.async_stop()

@@ -168,6 +168,7 @@ class FakeController:
         self.close_on_connect = False       # how a controller treats a key it does not hold
 
     async def start(self, server_cert: tuple[str, str], trusted_client_cert: str, port: int = 0):
+        self._start_args = (server_cert, trusted_client_cert)
         import asyncio
         import ssl
 
@@ -207,15 +208,26 @@ class FakeController:
             pass
 
     async def send(self, data: bytes) -> None:
-        for writer in self._writers:
-            writer.write(data)
-            await writer.drain()
+        for writer in list(self._writers):
+            if writer.is_closing():
+                self._writers.remove(writer)
+                continue
+            try:
+                writer.write(data)
+                await writer.drain()
+            except ConnectionError:
+                self._writers.remove(writer)
 
     async def drop(self) -> None:
         """Close every connection, as a rebooting controller does."""
         for writer in self._writers:
             writer.close()
         self._writers.clear()
+
+    async def restart(self) -> None:
+        """Listen again on the same port, after `stop`."""
+        server_cert, trusted = self._start_args
+        await self.start(server_cert, trusted, port=self.port)
 
     async def stop(self) -> None:
         import asyncio

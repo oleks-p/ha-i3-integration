@@ -34,9 +34,15 @@ SNAPSHOT_TIMEOUT = 30.0
 #: controller refuses a key it does not hold by accepting the connection and
 #: closing it, which is quick; one that is merely slow to send is not refused.
 START_GRACE = 1.0
+#: How long a command waits for the link to come back before it is refused.
+PUBLISH_WAIT = 5.0
+#: No bytes at all for this long means the link is dead without having said so.
+#: Every unit sends a heartbeat each 60 s, so a live controller is never this
+#: quiet; a router that dropped the connection silently is.
+IDLE_TIMEOUT = 180.0
 
 #: A message larger than this is not one: it means the framing is lost.
-MAX_BUFFER = 4 * 1024 * 1024
+MAX_BUFFER = 1024 * 1024
 
 
 def encode_message(topic: str, payload: str) -> bytes:
@@ -54,6 +60,9 @@ class MessageSplitter:
         self._depth = 0
         self._in_string = False
         self._escaped = False
+        #: Set when the buffer outgrew MAX_BUFFER and was thrown away. The
+        #: place in the stream is then lost, so the connection should be too.
+        self.overflowed = False
 
     def feed(self, data: bytes) -> list[dict]:
         self._buf += data
@@ -95,6 +104,7 @@ class MessageSplitter:
             if len(self._buf) > MAX_BUFFER:
                 self._buf.clear()
                 self._pos = self._depth = 0
+                self.overflowed = True
         return found
 
     @staticmethod
@@ -144,6 +154,7 @@ class SocketTransport:
         self._first = asyncio.Event()       # the first connection spoke or ended
         self._first_spoke = False
         self._warned = False                # one warning per outage, not per attempt
+        self._up = asyncio.Event()          # set while there is a link to write to
 
     @property
     def connected(self) -> bool:
@@ -158,6 +169,7 @@ class SocketTransport:
                 f"the client certificate or key cannot be read: {exc}") from exc
         try:
             reader, self._writer = await _open(self._host, self._port, self._ctx)
+            self._up.set()
         except (OSError, TimeoutError) as exc:
             raise ConfigEntryNotReady(
                 f"cannot reach the controller at {self._host}:{self._port}: {exc}") from exc
@@ -176,7 +188,10 @@ class SocketTransport:
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+                try:
+                    await self._task
+                except Exception:               # noqa: BLE001 - it is going away anyway
+                    _LOGGER.debug("the reader had already failed", exc_info=True)
             self._task = None
         self._close()
 
@@ -195,11 +210,34 @@ class SocketTransport:
         return remove
 
     async def async_publish(self, topic: str, payload: str) -> None:
-        writer = self._writer
-        if writer is None or writer.is_closing():
-            raise HomeAssistantError("the controller is not connected")
-        writer.write(encode_message(topic, payload))
-        await writer.drain()
+        """Send one message, waiting a little for the link if it is down.
+
+        A write that fails is retried once, on the link that replaces the dead
+        one. Whatever still goes wrong is a HomeAssistantError, which is what
+        a service call can show; a raw socket error would be a traceback.
+        """
+        data = encode_message(topic, payload)
+        failure: OSError | None = None
+        for _attempt in range(2):
+            writer = await self._wait_for_link()
+            try:
+                writer.write(data)
+                await writer.drain()
+                return
+            except OSError as exc:
+                failure = exc
+                self._up.clear()
+                writer.close()          # the reader sees it end and reconnects
+        raise HomeAssistantError(f"the command could not be sent: {failure}") from failure
+
+    async def _wait_for_link(self) -> asyncio.StreamWriter:
+        if not self.connected:
+            try:
+                async with asyncio.timeout(PUBLISH_WAIT):
+                    await self._up.wait()
+            except TimeoutError as exc:
+                raise HomeAssistantError("the controller is not connected") from exc
+        return self._writer
 
     def on_connection(self, callback: Callable[[bool], None]) -> CALLBACK_TYPE:
         self._connection.append(callback)
@@ -213,6 +251,7 @@ class SocketTransport:
     # ── the connection ─────────────────────────────────────────────────────
 
     def _close(self) -> None:
+        self._up.clear()
         if self._writer is not None:
             self._writer.close()
             self._writer = None
@@ -229,9 +268,18 @@ class SocketTransport:
             _LOGGER.exception("a listener raised on %r", arg)
 
     async def _run(self, reader: asyncio.StreamReader) -> None:
+        """Read, and when the link ends for any reason, reconnect - for ever.
+
+        Nothing short of being cancelled ends this: a reader that died quietly
+        would leave the entry looking loaded while every value went stale.
+        """
         backoff = BACKOFF_MIN
         while True:
-            spoke = await self._read(reader)
+            try:
+                spoke = await self._read(reader)
+            except Exception:                   # noqa: BLE001 - see above
+                _LOGGER.exception("reading from the controller failed unexpectedly")
+                spoke = False
             self._first.set()
             self._close()
             self._tell(False)
@@ -248,9 +296,13 @@ class SocketTransport:
                 try:
                     reader, self._writer = await _open(self._host, self._port, self._ctx)
                     break
-                except (OSError, TimeoutError) as exc:
-                    _LOGGER.debug("reconnect failed: %s", exc)
+                except Exception as exc:        # noqa: BLE001
+                    if isinstance(exc, OSError | TimeoutError):
+                        _LOGGER.debug("reconnect failed: %s", exc)
+                    else:
+                        _LOGGER.exception("reconnecting to the controller failed unexpectedly")
                     backoff = min(backoff * 2, BACKOFF_MAX)
+            self._up.set()
             _LOGGER.debug("connection to the controller at %s:%s reopened",
                           self._host, self._port)
             self._tell(True)
@@ -260,7 +312,17 @@ class SocketTransport:
         splitter = MessageSplitter()
         spoke = False
         try:
-            while data := await reader.read(65536):
+            while True:
+                try:
+                    async with asyncio.timeout(IDLE_TIMEOUT):
+                        data = await reader.read(65536)
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "nothing from the controller at %s:%s for %s s; dropping the link",
+                        self._host, self._port, IDLE_TIMEOUT)
+                    break
+                if not data:
+                    break
                 if not spoke:
                     spoke = True
                     self._first_spoke = True
@@ -271,6 +333,9 @@ class SocketTransport:
                     self._warned = False
                 for obj in splitter.feed(data):
                     self._dispatch(obj)
+                if splitter.overflowed:
+                    _LOGGER.warning("lost the message framing; dropping the link")
+                    break
         except (OSError, ssl.SSLError) as exc:
             _LOGGER.debug("read ended: %s", exc)
         return spoke

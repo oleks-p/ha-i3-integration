@@ -174,7 +174,10 @@ class Hub:
         # Both only mean something on MQTT: a controller publishes retained
         # discovery to a broker, and is asked to re-announce by a publish to
         # a topic. Over the local socket it sends everything on connect.
-        is_mqtt = isinstance(transport, MqttTransport)
+        # What only MQTT has is reached through this, never through Transport.
+        self._mqtt: MqttTransport | None = (
+            transport if isinstance(transport, MqttTransport) else None)
+        is_mqtt = self._mqtt is not None
         self.suppress_discovery: bool = conf[CONF_SUPPRESS_VENDOR_DISCOVERY] and is_mqtt
         self.reannounce: bool = conf[CONF_REANNOUNCE] and is_mqtt
         self.group_by_controller: bool = conf[CONF_GROUP_BY_CONTROLLER]
@@ -258,7 +261,7 @@ class Hub:
         if prefix is not None:
             for topic in discovery_topics(prefix):
                 self._unsubscribe.append(
-                    await self.transport.async_subscribe_raw(
+                    await self._mqtt.async_subscribe_raw(
                         topic, self._on_vendor_discovery, qos=1)
                 )
         self._unsubscribe.append(
@@ -374,7 +377,7 @@ class Hub:
         """
         if not self.suppress_discovery:
             return None
-        prefix = self.transport.discovery_prefix()
+        prefix = self._mqtt.discovery_prefix()
         if prefix is None:
             _LOGGER.debug("MQTT discovery is off; no duplicates to suppress")
         return prefix
@@ -392,7 +395,7 @@ class Hub:
             return
         _LOGGER.info("removing the controller's duplicate discovery at %s", msg.topic)
         self.hass.async_create_task(
-            self.transport.async_publish_raw(msg.topic, "", qos=1, retain=True))
+            self._mqtt.async_publish_raw(msg.topic, "", qos=1, retain=True))
 
     @callback
     def seed(self, point: str, payload: str, source: str) -> None:

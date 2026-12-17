@@ -30,7 +30,9 @@
       "cannot_connect": "Nothing answered at that address and port.",
       "bad_certificate": "The controller did not accept this certificate, or the files cannot be read. Check that it is enrolled on the controller.",
       "no_snapshot": "Connected, but the controller sent nothing. Try again in a moment.",
-      "file_not_found": "One of the files does not exist on this host."
+      "file_not_found": "One of the files does not exist on this host.",
+      "unknown": "Something unexpected went wrong; the Home Assistant log has the details.",
+      "mqtt_missing": "The MQTT integration is not set up. Set it up first, or choose the local connection."
     },
     "abort": {
       "already_configured": "i3 Atom is already set up.",

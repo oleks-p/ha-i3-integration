@@ -99,8 +99,9 @@ Leaves seen on one controller family:
 
 ## Install
 
-Requirements: Home Assistant 2026.8.0 or later, with the MQTT integration
-configured and connected to the broker the controller publishes to.
+Requirements: Home Assistant 2026.8.0 or later. For the MQTT connection, the
+MQTT integration configured and connected to the broker the controller
+publishes to; the local connection needs no broker.
 
 - **HACS:** add `https://github.com/oleks-p/ha-i3-integration` as a custom
   repository (category *Integration*), install **i3 Atom**, then restart Home
@@ -138,8 +139,13 @@ mutual TLS, and sends its whole state to every client that connects. Over it:
 - Nothing is blank after a restart: the state arrives on connect, so
   `reannounce` and vendor-discovery suppression, which are MQTT concerns, do
   nothing.
-- The connection is kept, and re-made with a growing delay if it drops; the
-  heartbeat rules (availability, restarts) work as over MQTT.
+- The connection is kept, and re-made with a growing delay if it drops. Every
+  unit sends a heartbeat each minute, so the rules for availability and
+  restarts work as over MQTT, and a link that has been silent for three
+  minutes is replaced.
+- A command sent while the link is down waits up to five seconds for it to
+  return, and a write that fails is tried once more on the new link; after
+  that the service call reports an error.
 
 The controller only talks to a client whose certificate it holds, and holds at
 most **5**. A certificate is enrolled once, over Bluetooth, with a tool outside

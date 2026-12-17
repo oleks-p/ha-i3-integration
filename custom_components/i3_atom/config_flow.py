@@ -11,6 +11,7 @@ entry without one has nothing to load.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from typing import Any
 
@@ -37,6 +38,8 @@ from .const import (
 )
 from .transport_socket import SocketCheckError, check_socket
 
+_LOGGER = logging.getLogger(__name__)
+
 
 def _transport_schema(default: str) -> vol.Schema:
     return vol.Schema({
@@ -59,16 +62,6 @@ def _socket_schema(current: dict[str, Any]) -> vol.Schema:
 
 class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
-
-    def __init__(self) -> None:
-        self._data: dict[str, Any] = {}
-
-    # ── a YAML block imported, as before: no choice, so MQTT ───────────────
-
-    async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
-        await self.async_set_unique_id(DOMAIN)
-        self._abort_if_unique_id_configured()
-        return self.async_create_entry(title="i3 Atom", data={})
 
     async def async_step_integration_discovery(
         self, discovery_info: dict[str, Any]
@@ -105,6 +98,11 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_show_form(step_id=step_id, data_schema=_transport_schema(default))
         if user_input[CONF_TRANSPORT] == TRANSPORT_SOCKET:
             return await self.async_step_socket()
+        if not self.hass.config_entries.async_entries("mqtt"):
+            # An entry for a transport that cannot start would only sit retrying.
+            return self.async_show_form(
+                step_id=step_id, data_schema=_transport_schema(TRANSPORT_MQTT),
+                errors={"base": "mqtt_missing"})
         return self._finish({CONF_TRANSPORT: TRANSPORT_MQTT})
 
     async def async_step_socket(
@@ -131,6 +129,9 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
             await check_socket(conn[CONF_HOST], conn[CONF_PORT], *files)
         except SocketCheckError as err:
             return {"base": err.reason}
+        except Exception:                       # noqa: BLE001 - a form, not a traceback
+            _LOGGER.exception("checking the controller failed unexpectedly")
+            return {"base": "unknown"}
         return {}
 
     def _finish(self, data: dict[str, Any]) -> ConfigFlowResult:
