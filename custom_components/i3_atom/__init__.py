@@ -47,7 +47,7 @@ import time
 from collections.abc import Callable
 from datetime import timedelta
 
-from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_ICON,
     CONF_ID,
@@ -556,15 +556,6 @@ def _build_transport(hass: HomeAssistant, entry: ConfigEntry, conf: ConfigType) 
     raise ConfigEntryError(f"unknown transport {kind!r}")
 
 
-@callback
-def _async_import(hass: HomeAssistant) -> None:
-    """Create the config entry for the YAML block, once."""
-    if not hass.config_entries.async_entries(DOMAIN):
-        hass.async_create_task(
-            hass.config_entries.flow.async_init(
-                DOMAIN, context={"source": SOURCE_IMPORT}, data={}))
-
-
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data[DATA_YAML] = config.get(DOMAIN)
 
@@ -573,18 +564,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if reloaded is None:
             return                      # invalid; Home Assistant has said why
         hass.data[DATA_YAML] = reloaded.get(DOMAIN)
-        entries = hass.config_entries.async_entries(DOMAIN)
-        if not entries:
-            if hass.data[DATA_YAML]:
-                _async_import(hass)
-            return
-        for entry in entries:
+        for entry in hass.config_entries.async_entries(DOMAIN):
             await hass.config_entries.async_reload(entry.entry_id)
 
     async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, _reload)
-
-    if hass.data[DATA_YAML]:
-        _async_import(hass)
     return True
 
 

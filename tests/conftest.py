@@ -61,6 +61,11 @@ async def setup_i3(
 
     async def _setup(conf: dict) -> ConfigEntry:
         assert await async_setup_component(hass, DOMAIN, {DOMAIN: conf})
+        if not hass.config_entries.async_entries(DOMAIN):
+            result = await hass.config_entries.flow.async_init(
+                DOMAIN, context={"source": "user"})
+            await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"transport": "mqtt"})
         await hass.async_block_till_done()
         entries = hass.config_entries.async_entries(DOMAIN)
         assert len(entries) == 1

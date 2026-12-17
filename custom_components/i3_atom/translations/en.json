@@ -3,13 +3,48 @@
     "step": {
       "user": {
         "title": "i3 Atom",
-        "description": "i3 Atom is configured in YAML. Add an `i3_atom:` block to configuration.yaml and restart Home Assistant; the entry is created from it."
+        "description": "How should Home Assistant reach the controllers? The entities themselves come from the `i3_atom:` block in configuration.yaml.",
+        "data": {
+          "transport": "Connection"
+        }
+      },
+      "reconfigure": {
+        "title": "i3 Atom",
+        "description": "How should Home Assistant reach the controllers? Entities are not affected.",
+        "data": {
+          "transport": "Connection"
+        }
+      },
+      "socket": {
+        "title": "Local connection",
+        "description": "The controller's address on your network, and the client certificate that was enrolled on it. The certificate and key are files on this Home Assistant host.",
+        "data": {
+          "host": "Controller address",
+          "port": "Port",
+          "cert_path": "Client certificate file",
+          "key_path": "Client key file"
+        }
       }
+    },
+    "error": {
+      "cannot_connect": "Nothing answered at that address and port.",
+      "bad_certificate": "The controller did not accept this certificate, or the files cannot be read. Check that it is enrolled on the controller.",
+      "no_snapshot": "Connected, but the controller sent nothing. Try again in a moment.",
+      "file_not_found": "One of the files does not exist on this host."
     },
     "abort": {
       "already_configured": "i3 Atom is already set up.",
       "single_instance_allowed": "i3 Atom is already set up.",
-      "yaml_only": "i3 Atom is configured in YAML. Add an `i3_atom:` block to configuration.yaml and restart Home Assistant; the entry is created from it."
+      "yaml_missing": "Add an `i3_atom:` block to configuration.yaml and restart Home Assistant first; it holds the entity list.",
+      "reconfigure_successful": "The connection was updated."
+    }
+  },
+  "selector": {
+    "transport": {
+      "options": {
+        "mqtt": "MQTT (through Home Assistant's MQTT integration)",
+        "socket": "Local connection (directly to the controller)"
+      }
     }
   },
   "services": {

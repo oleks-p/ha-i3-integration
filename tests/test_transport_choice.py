@@ -20,9 +20,12 @@ from custom_components.i3_atom.transport_socket import SocketTransport
 from tests.test_integration import RELAY, _conf
 
 
-async def test_an_entry_with_no_data_is_mqtt(hass, setup_i3):
-    entry = await setup_i3(_conf(RELAY))
-    assert entry.data == {}
+async def test_an_entry_made_before_there_was_a_choice_is_mqtt(hass, mqtt_mock, clock):
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: _conf(RELAY)})
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
     assert isinstance(entry.runtime_data.transport, MqttTransport)
 
 
