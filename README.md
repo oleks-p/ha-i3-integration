@@ -42,13 +42,16 @@ Home Assistant glue is deliberately thin.
 
 ```
 custom_components/i3_atom/
-  __init__.py      Hub: one MQTT subscription per leaf, payload cache, liveness,
-                   discovery suppression, re-announce, the config entry
+  __init__.py      Hub: one subscription per leaf, payload cache, liveness,
+                   discovery suppression and re-announce (MQTT only), the config entry
+  transport.py     The Transport protocol and Message
+  transport_mqtt.py   Reaches the controllers through Home Assistant's MQTT integration
+  transport_socket.py Reaches a controller over its own local mTLS socket
   model.py         Pure logic: topics, payload parsing, heartbeats and boots,
                    entity_id claim planning
   entity.py        Base entity: availability, restore-on-start, the command echo window
   const.py         Configuration schema and the validators adapters build options from
-  config_flow.py   The config entry, created from YAML
+  config_flow.py   Setup and reconfigure: choose the transport
   binary_sensor.py button.py climate.py cover.py fan.py
   light.py number.py select.py sensor.py switch.py
   valve.py                                            Platform adapters
@@ -105,13 +108,44 @@ configured and connected to the broker the controller publishes to.
 - **Manually:** copy `custom_components/i3_atom/` into your configuration's
   `custom_components/` directory, then restart.
 
-Configuration is YAML. On the first start with an `i3_atom:` block, the block
-is imported into a single **i3 Atom** entry under *Settings → Devices &
-services*. The entry holds nothing of its own; the YAML stays the source of
-truth. Adding the integration from the UI only points you back to YAML.
+The entities are configured in YAML. The connection is chosen in the UI.
+
+1. Add an `i3_atom:` block to `configuration.yaml` and restart Home Assistant.
+2. Add **i3 Atom** under *Settings → Devices & services → Add integration*
+   and choose how to reach the controllers:
+   - **MQTT**, through Home Assistant's MQTT integration (nothing more to say).
+   - **Local connection**, directly to a controller on your network. It asks
+     for the controller's address, the port (12345) and the client certificate
+     and key files. It connects to the controller before saving, and says why
+     it could not.
+
+The entry holds only that choice. Change it later with **Reconfigure** on the
+entry; the entities, their IDs and their history are untouched.
+
+An install from before 0.7 already has its entry and keeps working over MQTT.
+Since 0.7 a new install is no longer created automatically from the YAML
+block: the choice is made in the UI.
 
 After you change the YAML, call the **`i3_atom.reload`** action (or restart).
 It re-reads the block and reloads the entry.
+
+## Local connection
+
+A controller also serves its topic tree on a TCP port (12345) secured with
+mutual TLS, and sends its whole state to every client that connects. Over it:
+
+- No MQTT broker or MQTT integration is needed.
+- Nothing is blank after a restart: the state arrives on connect, so
+  `reannounce` and vendor-discovery suppression, which are MQTT concerns, do
+  nothing.
+- The connection is kept, and re-made with a growing delay if it drops; the
+  heartbeat rules (availability, restarts) work as over MQTT.
+
+The controller only talks to a client whose certificate it holds, and holds at
+most **5**. A certificate is enrolled once, over Bluetooth, with a tool outside
+Home Assistant, and the certificate and key files are then copied onto the
+Home Assistant host. Use one certificate per Home Assistant, not the one of
+a phone app, whose key never leaves the phone.
 
 ## Configuration
 
@@ -572,7 +606,11 @@ every entity in no area at all.
 
 ## Limitations
 
-- YAML only: there is no options UI, and the UI flow only points to YAML.
+- The entity list is YAML only: the UI chooses and tests the connection, and
+  nothing else.
+- The local connection does not verify the controller's certificate (it is
+  self-signed and the same on every device); the protection is that the
+  controller refuses a client it does not know.
 - `reannounce` relies on the controller treating an empty publish as a
   re-announce request. Verify that on your firmware.
 
