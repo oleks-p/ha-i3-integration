@@ -67,3 +67,53 @@ async def setup_i3(
         return entries[0]
 
     return _setup
+
+
+class FakeTransport:
+    """A transport with no wire: what the hub subscribes to is kept, what it
+    publishes is recorded, and a test delivers a controller's message by hand."""
+
+    client_id = "socket"
+
+    def __init__(self) -> None:
+        self.subscriptions: dict[str, list] = {}
+        self.published: list[tuple[str, str]] = []
+        self.started = False
+        self.stopped = False
+        self._connection: list = []
+        self.connected = True
+
+    async def async_start(self) -> None:
+        self.started = True
+
+    async def async_stop(self) -> None:
+        self.stopped = True
+
+    async def async_subscribe(self, topic, callback):
+        self.subscriptions.setdefault(topic, []).append(callback)
+        return lambda: self.subscriptions[topic].remove(callback)
+
+    async def async_publish(self, topic: str, payload: str) -> None:
+        self.published.append((topic, payload))
+
+    def on_connection(self, callback):
+        self._connection.append(callback)
+        return lambda: self._connection.remove(callback)
+
+    def deliver(self, topic: str, payload: str) -> None:
+        from custom_components.i3_atom.transport import Message
+        for callback in list(self.subscriptions.get(topic, ())):
+            callback(Message(topic, payload))
+
+    def set_connected(self, connected: bool) -> None:
+        self.connected = connected
+        for callback in list(self._connection):
+            callback(connected)
+
+
+@pytest.fixture
+def fake_transport(monkeypatch) -> FakeTransport:
+    transport = FakeTransport()
+    monkeypatch.setattr(
+        "custom_components.i3_atom._build_transport", lambda hass, entry, conf: transport)
+    return transport

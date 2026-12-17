@@ -81,9 +81,11 @@ from .const import (
     CONF_REANNOUNCE,
     CONF_SUPPRESS_VENDOR_DISCOVERY,
     CONF_TRANSLATION_KEY,
+    CONF_TRANSPORT,
     CONF_WRITES,
     CONFIG_SCHEMA,  # noqa: F401  - Home Assistant reads this off the module
     DOMAIN,
+    TRANSPORT_MQTT,
 )
 from .model import (
     ControllerHealth,
@@ -535,6 +537,14 @@ def _specs(conf: ConfigType) -> list[EntitySpec]:
     return specs
 
 
+def _build_transport(hass: HomeAssistant, entry: ConfigEntry, conf: ConfigType) -> Transport:
+    """The transport the entry chose. An entry with no data is MQTT."""
+    kind = entry.data.get(CONF_TRANSPORT, TRANSPORT_MQTT)
+    if kind == TRANSPORT_MQTT:
+        return MqttTransport(hass, conf[CONF_CLIENT_ID])
+    raise ConfigEntryError(f"transport {kind!r} is not available yet")
+
+
 @callback
 def _async_import(hass: HomeAssistant) -> None:
     """Create the config entry for the YAML block, once."""
@@ -576,7 +586,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: I3ConfigEntry) -> bool:
         raise ConfigEntryError(
             "configuration.yaml has no i3_atom: block; add it back, or delete "
             "this entry to remove the integration")
-    transport = MqttTransport(hass, conf[CONF_CLIENT_ID])
+    transport = _build_transport(hass, entry, conf)
     await transport.async_start()
 
     store = hass.data.get(DATA_STORE)

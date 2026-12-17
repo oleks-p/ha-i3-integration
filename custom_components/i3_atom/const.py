@@ -39,6 +39,18 @@ DOMAIN = "i3_atom"
 CONF_ALIASES = "aliases"
 CONF_AREA = "area"
 CONF_CLIENT_ID = "client_id"
+
+# The transport, kept in the config entry's data. No data at all - every entry
+# made before there was a choice - is MQTT.
+CONF_TRANSPORT = "transport"
+TRANSPORT_MQTT = "mqtt"
+TRANSPORT_SOCKET = "socket"
+CONF_HOST = "host"
+CONF_PORT = "port"
+CONF_CERT_PATH = "cert_path"
+CONF_KEY_PATH = "key_path"
+#: The port a controller serves its local protocol on.
+DEFAULT_SOCKET_PORT = 12345
 CONF_CONTROLLERS = "controllers"
 CONF_ENTITIES = "entities"
 CONF_GROUP_BY_CONTROLLER = "group_by_controller"

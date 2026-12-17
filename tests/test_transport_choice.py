@@ -1,0 +1,35 @@
+"""Which transport an entry uses, and what that does to what is loaded."""
+from __future__ import annotations
+
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.i3_atom.const import (
+    CONF_HOST,
+    CONF_TRANSPORT,
+    DOMAIN,
+    TRANSPORT_SOCKET,
+)
+from custom_components.i3_atom.transport_mqtt import MqttTransport
+
+from tests.test_integration import RELAY, _conf
+
+
+async def test_an_entry_with_no_data_is_mqtt(hass, setup_i3):
+    entry = await setup_i3(_conf(RELAY))
+    assert entry.data == {}
+    assert isinstance(entry.runtime_data.transport, MqttTransport)
+
+
+async def test_the_integration_loads_without_the_mqtt_integration(hass, fake_transport):
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=DOMAIN,
+        data={CONF_TRANSPORT: TRANSPORT_SOCKET, CONF_HOST: "192.0.2.10"})
+    entry.add_to_hass(hass)
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: _conf(RELAY)})
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert "mqtt" not in hass.config.components
+    assert fake_transport.started
+    assert "/devices/socket/events/A1B2/out/9/value" in fake_transport.subscriptions
