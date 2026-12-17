@@ -70,6 +70,14 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
         self._abort_if_unique_id_configured()
         return self.async_create_entry(title="i3 Atom", data={})
 
+    async def async_step_integration_discovery(
+        self, discovery_info: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """The offer made when a YAML block has no entry: go straight to the choice."""
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+        return await self.async_step_user()
+
     # ── first setup ────────────────────────────────────────────────────────
 
     async def async_step_user(
@@ -77,7 +85,9 @@ class I3AtomConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         if not self.hass.data.get(DATA_YAML):
             return self.async_abort(reason="yaml_missing")
-        await self.async_set_unique_id(DOMAIN)
+        # Not raise_on_progress: the offer above is the same setup, and finishing
+        # either closes the other.
+        await self.async_set_unique_id(DOMAIN, raise_on_progress=False)
         self._abort_if_unique_id_configured()
         return await self._choose("user", user_input, TRANSPORT_MQTT)
 

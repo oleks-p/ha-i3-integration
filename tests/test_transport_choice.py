@@ -49,3 +49,19 @@ async def test_a_socket_entry_builds_a_socket_transport(hass):
     transport = _build_transport(hass, entry, _conf(RELAY))
     assert isinstance(transport, SocketTransport)
     assert transport.client_id == "socket"
+
+
+async def test_a_setup_that_fails_after_the_transport_started_lets_go_of_it(
+    hass, fake_transport, monkeypatch
+):
+    """A socket left open holds one of the controller's few certificate slots."""
+    async def boom(self):
+        raise RuntimeError("the hub failed to start")
+
+    monkeypatch.setattr("custom_components.i3_atom.Hub.async_start", boom)
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=DOMAIN,
+                            data={CONF_TRANSPORT: TRANSPORT_SOCKET, CONF_HOST: "192.0.2.10"})
+    entry.add_to_hass(hass)
+    await async_setup_component(hass, DOMAIN, {DOMAIN: _conf(RELAY)})
+    await hass.async_block_till_done()
+    assert fake_transport.started and fake_transport.stopped

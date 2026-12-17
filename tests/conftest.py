@@ -165,6 +165,7 @@ class FakeController:
         self._writers: list = []
         self._server = None
         self._buffer = b""
+        self.close_on_connect = False       # how a controller treats a key it does not hold
 
     async def start(self, server_cert: tuple[str, str], trusted_client_cert: str, port: int = 0):
         import asyncio
@@ -193,6 +194,9 @@ class FakeController:
 
     async def _handle(self, reader, writer) -> None:
         self.connections += 1
+        if self.close_on_connect:
+            writer.close()
+            return
         self._writers.append(writer)
         try:
             while data := await reader.read(65536):

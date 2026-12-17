@@ -63,7 +63,9 @@ when first setting the integration up.
   `port`, `cert_path`, `key_path`. Absent data means `mqtt`.
 - Setup flow: a transport step, then (socket only) a connection step that
   tests the connection before saving. A Reconfigure step edits them.
-- YAML import keeps creating an MQTT entry. `mqtt` moves from `dependencies`
+- A YAML block no longer creates an entry by itself (decided during execution):
+  the integration is offered under "Discovered" and the transport is chosen in
+  the setup flow. Entries made before this keep working as MQTT. `mqtt` moves from `dependencies`
   to `after_dependencies`, and is awaited only for the MQTT transport.
 
 ## Stages

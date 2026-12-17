@@ -73,6 +73,7 @@ def test_a_multibyte_character_split_across_reads():
 def quick_backoff(monkeypatch):
     monkeypatch.setattr(transport_socket, "BACKOFF_MIN", 0.01)
     monkeypatch.setattr(transport_socket, "BACKOFF_MAX", 0.05)
+    monkeypatch.setattr(transport_socket, "START_GRACE", 0.2)
 
 
 @pytest.fixture
@@ -205,3 +206,32 @@ async def test_check_socket_with_a_silent_controller_is_no_snapshot(
         await check_socket("127.0.0.1", fake_controller.port,
                            fake_controller.cert_path, fake_controller.key_path)
     assert err.value.reason == "no_snapshot"
+
+
+async def test_a_controller_that_closes_at_once_is_not_ready(hass, fake_controller):
+    fake_controller.close_on_connect = True
+    t = SocketTransport(hass, "127.0.0.1", fake_controller.port,
+                        fake_controller.cert_path, fake_controller.key_path)
+    with pytest.raises(ConfigEntryNotReady):
+        await t.async_start()
+    assert t.connected is False
+
+
+async def test_a_controller_that_keeps_closing_is_asked_less_and_less_often(
+    hass, fake_controller, monkeypatch
+):
+    """Accepting and then closing is how a controller refuses a key it does not
+    hold; a link that opens is not a link that works, so the delay must grow."""
+    monkeypatch.setattr(transport_socket, "BACKOFF_MIN", 0.05)
+    monkeypatch.setattr(transport_socket, "BACKOFF_MAX", 0.4)
+    t = SocketTransport(hass, "127.0.0.1", fake_controller.port,
+                        fake_controller.cert_path, fake_controller.key_path)
+    await t.async_start()
+    fake_controller.close_on_connect = True
+    await fake_controller.drop()
+    try:
+        await asyncio.sleep(1.5)
+        # 0.05 s forever would be about thirty connections.
+        assert fake_controller.connections <= 10
+    finally:
+        await t.async_stop()

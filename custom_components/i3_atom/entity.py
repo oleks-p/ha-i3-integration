@@ -18,6 +18,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
+
 try:
     from homeassistant.helpers.typing import Undefined
 except ImportError:  # Home Assistant before 2026.12, which named it UNDEFINED

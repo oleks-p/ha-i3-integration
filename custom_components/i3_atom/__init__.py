@@ -47,7 +47,7 @@ import time
 from collections.abc import Callable
 from datetime import timedelta
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_INTEGRATION_DISCOVERY, ConfigEntry
 from homeassistant.const import (
     CONF_ICON,
     CONF_ID,
@@ -556,6 +556,19 @@ def _build_transport(hass: HomeAssistant, entry: ConfigEntry, conf: ConfigType) 
     raise ConfigEntryError(f"unknown transport {kind!r}")
 
 
+@callback
+def _async_offer_setup(hass: HomeAssistant) -> None:
+    """Say that the YAML block is waiting for a connection to be chosen.
+
+    Nothing is created for the user: how the controllers are reached is their
+    decision. But a block with no entry does nothing at all, and silence reads
+    as broken, so the integration is offered under "Discovered".
+    """
+    if not hass.config_entries.async_entries(DOMAIN):
+        hass.async_create_task(hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_INTEGRATION_DISCOVERY}, data={}))
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data[DATA_YAML] = config.get(DOMAIN)
 
@@ -564,10 +577,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if reloaded is None:
             return                      # invalid; Home Assistant has said why
         hass.data[DATA_YAML] = reloaded.get(DOMAIN)
+        if not hass.config_entries.async_entries(DOMAIN) and hass.data[DATA_YAML]:
+            _async_offer_setup(hass)
         for entry in hass.config_entries.async_entries(DOMAIN):
             await hass.config_entries.async_reload(entry.entry_id)
 
     async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, _reload)
+    if hass.data[DATA_YAML]:
+        _async_offer_setup(hass)
     return True
 
 
@@ -582,24 +599,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: I3ConfigEntry) -> bool:
             "this entry to remove the integration")
     transport = _build_transport(hass, entry, conf)
     await transport.async_start()
+    try:
+        store = hass.data.get(DATA_STORE)
+        if store is None:
+            store = hass.data[DATA_STORE] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        hub = Hub(hass, conf, store, transport)
+        for spec in _specs(conf):
+            hub.add(spec)
+        await hub.async_start()
+        entry.runtime_data = hub
 
-    store = hass.data.get(DATA_STORE)
-    if store is None:
-        store = hass.data[DATA_STORE] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
-    hub = Hub(hass, conf, store, transport)
-    for spec in _specs(conf):
-        hub.add(spec)
-    await hub.async_start()
-    entry.runtime_data = hub
+        async def _on_stop(_event: Event) -> None:
+            await hub.async_stop()
 
-    async def _on_stop(_event: Event) -> None:
-        await hub.async_stop()
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop))
 
-    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop))
-
-    # Only the platforms this configuration actually uses. A site with no
-    # dimmers loads no light platform.
-    await hass.config_entries.async_forward_entry_setups(entry, hub.platforms())
+        # Only the platforms this configuration actually uses. A site with no
+        # dimmers loads no light platform.
+        await hass.config_entries.async_forward_entry_setups(entry, hub.platforms())
+    except BaseException:
+        # Home Assistant does not unload an entry whose setup failed, and an
+        # open socket holds one of the controller's few certificate slots.
+        await transport.async_stop()
+        raise
     return True
 
 

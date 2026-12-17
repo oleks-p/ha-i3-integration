@@ -137,3 +137,19 @@ async def test_reconfigure_changes_the_transport_in_place(
     updated = hass.config_entries.async_entries(DOMAIN)
     assert [e.entry_id for e in updated] == [entry_id]
     assert updated[0].data[CONF_TRANSPORT] == TRANSPORT_SOCKET
+
+
+async def test_a_yaml_block_with_no_entry_offers_to_set_up(hass, yaml_present):
+    """Nothing is created behind the user's back, but nothing is silent either."""
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert [f["context"]["source"] for f in flows] == ["integration_discovery"]
+    result = await hass.config_entries.flow.async_configure(flows[0]["flow_id"])
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "user"
+
+
+async def test_finishing_the_flow_by_hand_closes_the_offer(hass, yaml_present):
+    result = await _start(hass)
+    await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_TRANSPORT: TRANSPORT_MQTT})
+    await hass.async_block_till_done()
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []

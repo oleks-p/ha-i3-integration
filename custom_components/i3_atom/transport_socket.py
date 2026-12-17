@@ -30,6 +30,10 @@ CONNECT_TIMEOUT = 10.0
 #: How long a new connection may take to start sending. The snapshot can begin
 #: several seconds after connecting.
 SNAPSHOT_TIMEOUT = 30.0
+#: How long starting waits to learn whether the controller accepts us. A
+#: controller refuses a key it does not hold by accepting the connection and
+#: closing it, which is quick; one that is merely slow to send is not refused.
+START_GRACE = 1.0
 
 #: A message larger than this is not one: it means the framing is lost.
 MAX_BUFFER = 4 * 1024 * 1024
@@ -137,6 +141,9 @@ class SocketTransport:
         # state as soon as it is connected, which can be before the hub has
         # said what it wants; a subscription is given what it missed.
         self._last: dict[str, str] = {}
+        self._first = asyncio.Event()       # the first connection spoke or ended
+        self._first_spoke = False
+        self._warned = False                # one warning per outage, not per attempt
 
     @property
     def connected(self) -> bool:
@@ -156,6 +163,14 @@ class SocketTransport:
                 f"cannot reach the controller at {self._host}:{self._port}: {exc}") from exc
         self._task = self.hass.async_create_background_task(
             self._run(reader), name="i3_atom socket")
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(START_GRACE):
+                await self._first.wait()
+        if self._first.is_set() and not self._first_spoke:
+            await self.async_stop()
+            raise ConfigEntryNotReady(
+                "the controller closed the connection at once; is this client "
+                "certificate enrolled on it, and is there a free slot?")
 
     async def async_stop(self) -> None:
         if self._task is not None:
@@ -216,12 +231,18 @@ class SocketTransport:
     async def _run(self, reader: asyncio.StreamReader) -> None:
         backoff = BACKOFF_MIN
         while True:
-            await self._read(reader)
+            spoke = await self._read(reader)
+            self._first.set()
             self._close()
             self._tell(False)
-            _LOGGER.warning(
-                "connection to the controller at %s:%s lost; reconnecting",
-                self._host, self._port)
+            # A link that opened and said nothing is not a link that works: the
+            # delay is only forgiven once the controller has actually spoken.
+            backoff = BACKOFF_MIN if spoke else min(backoff * 2, BACKOFF_MAX)
+            if spoke or not self._warned:
+                _LOGGER.warning(
+                    "connection to the controller at %s:%s lost; reconnecting",
+                    self._host, self._port)
+                self._warned = True
             while True:
                 await asyncio.sleep(backoff)
                 try:
@@ -230,20 +251,29 @@ class SocketTransport:
                 except (OSError, TimeoutError) as exc:
                     _LOGGER.debug("reconnect failed: %s", exc)
                     backoff = min(backoff * 2, BACKOFF_MAX)
-            backoff = BACKOFF_MIN
-            _LOGGER.info("connection to the controller at %s:%s restored",
-                         self._host, self._port)
+            _LOGGER.debug("connection to the controller at %s:%s reopened",
+                          self._host, self._port)
             self._tell(True)
 
-    async def _read(self, reader: asyncio.StreamReader) -> None:
-        """Read until the connection ends, for any reason."""
+    async def _read(self, reader: asyncio.StreamReader) -> bool:
+        """Read until the connection ends, for any reason. True if it spoke."""
         splitter = MessageSplitter()
+        spoke = False
         try:
             while data := await reader.read(65536):
+                if not spoke:
+                    spoke = True
+                    self._first_spoke = True
+                    self._first.set()
+                    if self._warned:
+                        _LOGGER.info("connection to the controller at %s:%s restored",
+                                     self._host, self._port)
+                    self._warned = False
                 for obj in splitter.feed(data):
                     self._dispatch(obj)
         except (OSError, ssl.SSLError) as exc:
             _LOGGER.debug("read ended: %s", exc)
+        return spoke
 
     def _dispatch(self, obj: dict) -> None:
         topic = obj.get("topic")

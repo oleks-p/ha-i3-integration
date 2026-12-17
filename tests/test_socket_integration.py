@@ -34,6 +34,7 @@ ROOT = "/devices/socket"
 def quick_backoff(monkeypatch):
     monkeypatch.setattr(transport_socket, "BACKOFF_MIN", 0.01)
     monkeypatch.setattr(transport_socket, "BACKOFF_MAX", 0.05)
+    monkeypatch.setattr(transport_socket, "START_GRACE", 0.2)
 
 
 @pytest.fixture
