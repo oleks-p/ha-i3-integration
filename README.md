@@ -116,9 +116,12 @@ The entities are configured in YAML. The connection is chosen in the UI.
    and choose how to reach the controllers:
    - **MQTT**, through Home Assistant's MQTT integration (nothing more to say).
    - **Local connection**, directly to a controller on your network. It asks
-     for the controller's address, the port (12345) and the client certificate
-     and key files. It connects to the controller before saving, and says why
-     it could not.
+     for the controller's address and port (12345), and for a client
+     certificate: Home Assistant can enroll one itself over Bluetooth, or you
+     can upload a certificate and key you already have. It connects to the
+     controller before saving, and says why it could not. A controller that
+     announces itself on the network (`_i3connect._tcp`) is offered with its
+     address filled in.
 
 The entry holds only that choice. Change it later with **Reconfigure** on the
 entry; the entities, their IDs and their history are untouched.
@@ -147,11 +150,29 @@ mutual TLS, and sends its whole state to every client that connects. Over it:
   return, and a write that fails is tried once more on the new link; after
   that the service call reports an error.
 
+### The client certificate
+
 The controller only talks to a client whose certificate it holds, and holds at
-most **5**. A certificate is enrolled once, over Bluetooth, with a tool outside
-Home Assistant, and the certificate and key files are then copied onto the
-Home Assistant host. Use one certificate per Home Assistant, not the one of
-a phone app, whose key never leaves the phone.
+most **5**. Use one certificate per Home Assistant, not the one of a phone app,
+whose key never leaves the phone. Nobody types a path: the files are kept
+privately by the integration under `.storage/i3_atom/` (mode 0600), and are
+removed with the entry.
+
+- **Enroll over Bluetooth** (offered when Home Assistant has a Bluetooth
+  adapter or proxy). Pick the controller from the list, enter its PIN and a
+  name for the key. Home Assistant makes the key pair, puts only the
+  certificate on the controller, and tests the connection. The PIN is used
+  once, is never saved or logged, and a refused PIN is not retried. A
+  controller that already holds five keys is left alone. If the certificate
+  is enrolled but the connection test fails, the form asks again for the
+  address without enrolling a second time.
+- **Upload** a certificate and its unencrypted PEM key. They are checked
+  before anything is stored (they parse, and the key belongs to the
+  certificate). Use this on a host without Bluetooth - for example Home
+  Assistant in a container that cannot see the adapter - after enrolling with
+  any tool that can.
+
+One controller only: the connection is made to a single address.
 
 ## Configuration
 
@@ -691,9 +712,25 @@ back as its object id with the underscores turned into spaces, with
 simply the old behaviour - one language for everybody - which is a soft
 failure you can see and fix rather than a board full of `hall sconce`.
 
-So a bundle that is generated per installation has to be reinstalled after
-every update of this integration. If you generate yours, make that check part
-of the upgrade.
+### A site's names, kept out of the integration
+
+Because updating the integration replaces its folder - and with it any bundle
+installed there - a site's names are better kept in the **configuration**
+folder, where an update does not reach: `<config>/i3_atom/names/<language>.json`,
+shaped like a bundle:
+
+```json
+{"entity": {"light": {"hall_sconce": {"name": "Світильники передпокій"}}}}
+```
+
+The file for the instance's language is used, then its base language, then
+`en`. A key found there wins; otherwise the integration's own bundle, and then
+the configured `name`, apply as above. The files are read when the entry is
+set up, so `i3_atom.reload` picks up a change without a restart. The integration
+ships no names of its own in this folder.
+
+A bundle that is still installed inside the integration keeps working, but
+has to be reinstalled after every update.
 
 ### Releasing
 
